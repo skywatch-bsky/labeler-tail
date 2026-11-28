@@ -13,30 +13,50 @@ import (
 	"github.com/skywatch-bsky/label-consumer/internal/metrics"
 )
 
-// ProcessLabelBatch commits label changes and the cursor in one transaction, so a saved cursor never skips uncommitted labels.
-func ProcessLabelBatch(ctx context.Context, pool *pgxpool.Pool, labelerHost string, seq int64, labels []*comatproto.LabelDefs_Label) error {
+// ProcessLabelBatch commits fresh label changes, per-DID progress, and the host
+// cursor in one transaction. Stale batches save the cursor without applying labels.
+func ProcessLabelBatch(ctx context.Context, pool *pgxpool.Pool, labelerHost, labelerDID string, seq int64, labels []*comatproto.LabelDefs_Label) error {
+	for i, label := range labels {
+		if label == nil {
+			return fmt.Errorf("validating label %d: nil label", i)
+		}
+		if label.Src != labelerDID {
+			return fmt.Errorf("validating label %d: source %q does not match labeler DID %q", i, label.Src, labelerDID)
+		}
+	}
+
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
-	for _, label := range labels {
-		neg := label.Neg != nil && *label.Neg
-		if neg {
-			if err := deleteLabel(ctx, tx, label); err != nil {
-				return fmt.Errorf("deleting label: %w", err)
+	progress, err := lockProgress(ctx, tx, labelerDID)
+	if err != nil {
+		return err
+	}
+	if seq > progress {
+		for _, label := range labels {
+			neg := label.Neg != nil && *label.Neg
+			if neg {
+				if err := deleteLabel(ctx, tx, label); err != nil {
+					return fmt.Errorf("deleting label: %w", err)
+				}
+				metrics.LabelsProcessed.WithLabelValues(labelerDID, "delete").Inc()
+			} else {
+				if err := upsertLabel(ctx, tx, label); err != nil {
+					return fmt.Errorf("upserting label: %w", err)
+				}
+				metrics.LabelsProcessed.WithLabelValues(labelerDID, "upsert").Inc()
 			}
-			metrics.LabelsProcessed.WithLabelValues(labelerHost, "delete").Inc()
-		} else {
-			if err := upsertLabel(ctx, tx, label); err != nil {
-				return fmt.Errorf("upserting label: %w", err)
-			}
-			metrics.LabelsProcessed.WithLabelValues(labelerHost, "upsert").Inc()
+		}
+
+		if _, err := tx.Exec(ctx, "UPDATE labeler_progress SET upstream_seq = $2, updated_at = now() WHERE did = $1", labelerDID, seq); err != nil {
+			return fmt.Errorf("updating labeler progress: %w", err)
 		}
 	}
 
-	if err := updateCursor(ctx, tx, labelerHost, seq); err != nil {
+	if err := updateCursor(ctx, tx, labelerDID, labelerHost, seq); err != nil {
 		return fmt.Errorf("updating cursor: %w", err)
 	}
 
@@ -83,13 +103,13 @@ func deleteLabel(ctx context.Context, tx pgx.Tx, label *comatproto.LabelDefs_Lab
 	return err
 }
 
-func updateCursor(ctx context.Context, tx pgx.Tx, labelerHost string, seq int64) error {
+func updateCursor(ctx context.Context, tx pgx.Tx, labelerDID, endpoint string, seq int64) error {
 	_, err := tx.Exec(ctx, `
-		INSERT INTO label_consumer_cursors (labeler_host, cursor, updated_at)
-		VALUES ($1, $2, now())
-		ON CONFLICT (labeler_host) DO UPDATE SET
+		INSERT INTO direct_labeler_cursors (labeler_did, endpoint, cursor, updated_at)
+		VALUES ($1, $2, $3, now())
+		ON CONFLICT (labeler_did, endpoint) DO UPDATE SET
 			cursor = EXCLUDED.cursor,
 			updated_at = now()
-	`, labelerHost, seq)
+	`, labelerDID, endpoint, seq)
 	return err
 }

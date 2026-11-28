@@ -1,0 +1,136 @@
+// pattern: Imperative Shell
+
+// Package backfill drains labeler history before the live relay subscription starts.
+package backfill
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/skywatch-bsky/label-consumer/internal/backoff"
+	"github.com/skywatch-bsky/label-consumer/internal/relay"
+	"github.com/skywatch-bsky/label-consumer/internal/storage"
+	"golang.org/x/sync/errgroup"
+)
+
+type Store interface {
+	GetBackfillStatus(ctx context.Context, did string) (*storage.BackfillStatus, error)
+	MarkBackfillComplete(ctx context.Context, did, endpoint string) error
+	ReadDirectCursor(ctx context.Context, did, endpoint string) (*int64, error)
+}
+
+type Session interface {
+	Run(ctx context.Context) error
+}
+
+type SessionConfig struct {
+	Endpoint, LabelerDID     string
+	InitialCursor, TargetSeq *int64
+	IdleTimeout              time.Duration
+	MaxDrain                 time.Duration
+}
+
+type Config struct {
+	MaxDrain    time.Duration
+	IdleTimeout time.Duration
+}
+
+const MaxAttempts = 3
+
+// Run waits for every labeler to complete or defer. Only parent cancellation
+// fails the phase; a failed labeler can still receive live labels from the relay.
+func Run(ctx context.Context, cfg Config, store Store, labelers []relay.ResolvedLabeler,
+	newSession func(SessionConfig) Session, retryCfg backoff.Config,
+	sleep func(context.Context, time.Duration) error,
+) error {
+	if cfg.MaxDrain <= 0 {
+		cfg.MaxDrain = 30 * time.Minute
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = time.Minute
+	}
+
+	var group errgroup.Group
+	for _, labeler := range labelers {
+		group.Go(func() error {
+			if err := drainLabeler(ctx, cfg, store, labeler, newSession, retryCfg, sleep); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				log.Printf("warning: backfill labeler=%s endpoint=%s deferred: the drain will be retried on the next process restart; events whose sequences fall below already-applied progress are not recoverable by retrying: %v", labeler.DID, labeler.Endpoint, err)
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func drainLabeler(ctx context.Context, cfg Config, store Store, labeler relay.ResolvedLabeler,
+	newSession func(SessionConfig) Session, retryCfg backoff.Config,
+	sleep func(context.Context, time.Duration) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	status, err := store.GetBackfillStatus(ctx, labeler.DID)
+	if err != nil {
+		return fmt.Errorf("failed to read backfill status: %w", err)
+	}
+	if status != nil && status.Complete {
+		return nil
+	}
+	retry := backoff.New(retryCfg, sleep)
+	for attempt := 1; attempt <= MaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cursor, cursorErr := store.ReadDirectCursor(ctx, labeler.DID, labeler.Endpoint)
+		if cursorErr != nil {
+			return fmt.Errorf("failed to read backfill cursor: %w", cursorErr)
+		}
+		if labeler.LastUpstreamSeq != nil && cursor != nil && *cursor >= *labeler.LastUpstreamSeq {
+			return store.MarkBackfillComplete(ctx, labeler.DID, labeler.Endpoint)
+		}
+		err = drainAttempt(ctx, cfg, labeler, newSession)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			if err := store.MarkBackfillComplete(ctx, labeler.DID, labeler.Endpoint); err != nil {
+				return fmt.Errorf("failed to mark backfill complete: %w", err)
+			}
+			return nil
+		}
+		log.Printf("warning: backfill labeler=%s endpoint=%s attempt=%d/%d failed: %v", labeler.DID, labeler.Endpoint, attempt, MaxAttempts, err)
+		if attempt < MaxAttempts {
+			if waitErr := retry.Wait(ctx); waitErr != nil {
+				return fmt.Errorf("failed to wait before backfill retry: %w", waitErr)
+			}
+		}
+	}
+	return fmt.Errorf("failed to drain after %d attempts: %w", MaxAttempts, err)
+}
+
+func drainAttempt(ctx context.Context, cfg Config, labeler relay.ResolvedLabeler, newSession func(SessionConfig) Session) error {
+	attemptCtx, cancel := context.WithTimeout(ctx, cfg.MaxDrain)
+	defer cancel()
+	zero := int64(0)
+	session := newSession(SessionConfig{
+		Endpoint: labeler.Endpoint, LabelerDID: labeler.DID,
+		InitialCursor: &zero, TargetSeq: labeler.LastUpstreamSeq,
+		IdleTimeout: cfg.IdleTimeout, MaxDrain: cfg.MaxDrain,
+	})
+	if session == nil {
+		return fmt.Errorf("failed to create backfill session")
+	}
+	err := session.Run(attemptCtx)
+	if attemptCtx.Err() != nil {
+		return attemptCtx.Err()
+	}
+	return err
+}

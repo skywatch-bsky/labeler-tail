@@ -3,76 +3,67 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log"
-	"net/http"
 	"os/signal"
 	"syscall"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"golang.org/x/sync/errgroup"
-
+	"github.com/skywatch-bsky/label-consumer/internal/app"
+	"github.com/skywatch-bsky/label-consumer/internal/backfill"
+	"github.com/skywatch-bsky/label-consumer/internal/backoff"
 	"github.com/skywatch-bsky/label-consumer/internal/config"
 	"github.com/skywatch-bsky/label-consumer/internal/consumer"
+	"github.com/skywatch-bsky/label-consumer/internal/relay"
 	"github.com/skywatch-bsky/label-consumer/internal/storage"
 )
 
-func main() {
-	log.Println("label-consumer starting")
+type resolverFunc func(context.Context) ([]relay.ResolvedLabeler, []relay.SkippedLabeler, error)
 
+func (f resolverFunc) Resolve(ctx context.Context) ([]relay.ResolvedLabeler, []relay.SkippedLabeler, error) {
+	return f(ctx)
+}
+
+type backfillerFunc func(context.Context, []relay.ResolvedLabeler) error
+
+func (f backfillerFunc) Run(ctx context.Context, labelers []relay.ResolvedLabeler) error {
+	return f(ctx, labelers)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		log.Fatalf("label-consumer: %v", err)
+	}
+}
+
+func run(ctx context.Context) error {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("failed to load config: %v", err)
+		return err
 	}
-
-	log.Printf("config loaded: labelers=%v", cfg.Labelers)
-
-	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-
+	log.Printf("label-consumer starting: labelers=%d relay=%s config=%s", len(cfg.LabelerDIDs), cfg.RelayHost, cfg.ConfigPath)
 	pool, err := storage.Connect(ctx, cfg.PostgresDSN)
 	if err != nil {
-		log.Fatalf("failed to connect to postgres: %v", err)
+		return err
 	}
 	defer pool.Close()
-
 	if err := storage.EnsureSchema(ctx, pool); err != nil {
-		log.Fatalf("failed to ensure schema: %v", err)
+		return err
 	}
-
-	log.Println("schema ready")
-
-	g, gctx := errgroup.WithContext(ctx)
-
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
-	srv := &http.Server{Addr: ":9090", Handler: mux}
-
-	g.Go(func() error {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			return fmt.Errorf("metrics server: %w", err)
-		}
-		return nil
+	retryCfg := backoff.Config{Jitter: 0.2}
+	resolver := resolverFunc(func(ctx context.Context) ([]relay.ResolvedLabeler, []relay.SkippedLabeler, error) {
+		return relay.ResolveLabelers(ctx, nil, cfg.RelayHost, cfg.LabelerDIDs, backoff.New(retryCfg, nil))
 	})
-
-	g.Go(func() error {
-		<-gctx.Done()
-		return srv.Shutdown(context.Background())
+	bf := backfillerFunc(func(ctx context.Context, labelers []relay.ResolvedLabeler) error {
+		return backfill.Run(ctx, backfill.Config{}, &storage.BackfillStore{Pool: pool}, labelers, func(sc backfill.SessionConfig) backfill.Session {
+			return &consumer.Consumer{Host: sc.Endpoint, LabelerDID: sc.LabelerDID, Store: &storage.LabelStore{Pool: pool}, InitialCursor: sc.InitialCursor, TargetSeq: sc.TargetSeq, IdleTimeout: sc.IdleTimeout}
+		}, retryCfg, nil)
 	})
-
-	for _, host := range cfg.Labelers {
-		c := &consumer.Consumer{
-			Host:          host,
-			Pool:          pool,
-			InitialCursor: cfg.InitialCursor,
-		}
-		g.Go(func() error {
-			return c.Run(gctx)
-		})
+	dids := make(map[string]struct{}, len(cfg.LabelerDIDs))
+	for _, did := range cfg.LabelerDIDs {
+		dids[did] = struct{}{}
 	}
-
-	if err := g.Wait(); err != nil {
-		log.Fatalf("consumer error: %v", err)
-	}
+	live := &relay.Stream{RelayHost: cfg.RelayHost, DIDs: dids, Sink: &storage.RelayStore{Pool: pool}, Retry: backoff.New(retryCfg, nil)}
+	return app.Run(ctx, app.RunConfig{RelayHost: cfg.RelayHost, DIDs: cfg.LabelerDIDs, Backoff: retryCfg}, resolver, bf, live, ":9090")
 }

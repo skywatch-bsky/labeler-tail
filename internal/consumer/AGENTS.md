@@ -1,28 +1,29 @@
-# Label Subscription Consumer
+# Direct labeler backfill session
 
 Last verified: 2026-11-28
 
 ## Purpose
-Keep each labeler's subscription ordered and resume from durable progress, so processing failures cannot silently skip label batches.
+Drain one labeler's history without advancing a cursor beyond uncommitted label changes. The backfill runner owns retries and deadlines.
 
 ## Contracts
-- **Exposes:** `Consumer{Host, Pool, InitialCursor}.Run(ctx) error` for one subscription session.
-- **Expects:** a host without a URL scheme, an initialized PostgreSQL pool/schema, and a cancellation context.
-- **Guarantees:** a saved cursor from `storage.ReadCursor` takes precedence over `InitialCursor`. If both are nil, the subscription URL omits the cursor parameter.
-- Uses `wss://<host>/xrpc/com.atproto.label.subscribeLabels` and decodes binary CBOR frames with Indigo types.
-- Processes `#labels` batches synchronously through `storage.ProcessLabelBatch`. A decoding, persistence, connection, or protocol error frame ends the session and returns an error.
+- `Consumer.Run(ctx)` runs one subscription session through `wss://<host>/xrpc/com.atproto.label.subscribeLabels`.
+- Supply a bare `Host`, the resolved `LabelerDID`, and a `Store`. SQL belongs in storage, not this package.
+- `Store` exposes `ReadDirectCursor(ctx, labelerDID, endpoint)` and `ProcessLabelBatch`. Each batch includes the endpoint, DID, upstream sequence, and labels.
+- Before dialing, read the durable cursor for the exact DID and endpoint pair. It takes precedence over `InitialCursor`.
+- If neither exists, use `cursor=0` for retained replay. Legacy host-only cursors never supply a fallback.
+- Process each binary CBOR batch synchronously before reading another frame.
+- With `TargetSeq`, persist the crossing batch before returning success when its sequence reaches or exceeds the target.
+- Before each read, apply `IdleTimeout` when positive. A timeout succeeds only without a target. A timeout below a known target fails.
+- A nil `Dialer` uses the default WebSocket dialer. Tests inject a dialer that trusts their TLS server.
 
-## Dependencies and Boundaries
-- Uses `storage` for cursor lookup and batch persistence, and `metrics` for connection state.
-- Called by `main.go`, which coordinates cancellation across subscriptions.
-- Keep SQL and label mutation rules in `storage`; the consumer owns stream framing and dispatch.
-
-## Decisions and Invariants
-- Read the durable cursor before dialing; the configured initial cursor is only a fallback for hosts without saved progress.
-- Complete each batch before reading the next to preserve stream order.
-- Cancellation closes the WebSocket to unblock a pending read.
+## Invariants
+- Storage commits labels, per-DID applied progress, and the DID+endpoint cursor together. A valid stale batch still saves its cursor.
+- Storage rejects nil labels and sources that differ from `LabelerDID`, including stale batches. Rejection leaves labels, progress, and cursor unchanged.
+- Cancellation closes the connection to unblock reads. Each session closes its completion channel and joins its cancellation watcher before returning.
+- A runner-owned deadline bounds the whole drain attempt. Read idle timeouts alone cannot bound a continuously active stream.
 
 ## Gotchas
-- `Run` does not reconnect or retry. Its caller currently ends the service on a consumer error.
-- Non-binary frames are skipped; unknown operations/message types are logged and ignored. `#info` is logged without saving a cursor.
-- Host identity is the exact configured string used as the database cursor key and metric label.
+- `Run` does not reconnect. Return connection, decoding, persistence, and protocol errors to the runner.
+- Non-binary frames and unknown operations/types do not change the cursor. `#info` only produces a log entry.
+- Direct cursor identity includes both DID and endpoint. A shared endpoint does not share direct resume progress between DIDs.
+- Endpoint changes select a separate direct cursor but do not reset per-DID applied progress or the sequence guard.

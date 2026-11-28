@@ -1,0 +1,4 @@
+# Labeler DIDs to consume. Find DIDs in the community registry:
+# https://relay.labeler.community/xrpc/community.labeler.sync.getLabelers
+- did:plc:oz5zavafp7szpd2yyko57ccz   # labeler.divy.zone
+- did:plc:l2s5mv6h2j5gyoacsxdxdfom   # dicorcia.tail8ac55.ts.net
