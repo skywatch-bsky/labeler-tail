@@ -1,8 +1,10 @@
-# Label Consumer
+# labeler-tail
 
 Last verified: 2026-11-28
 
 ## Project
+Repository: `github.com/skywatch-bsky/labeler-tail`. The repository rename does not change the Go module path or runtime identifiers.
+
 Go service that stores AT Protocol labels in PostgreSQL. It resolves configured labeler DIDs, backfills their direct streams, then consumes one community relay stream. The module is `github.com/skywatch-bsky/label-consumer`. The approved toolchain pin is Go 1.27.3, including the Docker builder. Core dependencies include Indigo, Gorilla WebSocket, pgx v5, Prometheus, errgroup, and yaml.v3. The relay is a network dependency, not a Go module dependency.
 
 ## Commands

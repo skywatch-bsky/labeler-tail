@@ -1,6 +1,6 @@
-# ozone-tail
+# labeler-tail
 
-For operators who need AT Protocol moderation labels, ozone-tail stores label changes in PostgreSQL. It retrieves retained history directly from configured labelers, then consumes one community relay stream. It saves label changes and stream positions, called cursors, in the same database transaction.
+For operators who need AT Protocol moderation labels, labeler-tail stores label changes in PostgreSQL. It retrieves retained history directly from configured labelers, then consumes one community relay stream. It saves label changes and stream positions, called cursors, in the same database transaction.
 
 ## Install and run
 
@@ -8,7 +8,7 @@ Use Docker with Linux container support and Docker Compose. This deployment runs
 
 Use the supplied Compose settings only on a trusted development machine. They include development database credentials and publish database port `5432` and metrics port `9090`. Both ports must be available. These settings are not production security guidance.
 
-1. Download the [project source](https://github.com/skywatch-bsky/ozone-tail) and extract it.
+1. Download the [project source](https://github.com/skywatch-bsky/labeler-tail) and extract it.
 2. Open your terminal application in the folder that contains `docker-compose.yaml`.
 3. Copy the example configuration:
 
@@ -54,13 +54,13 @@ Use **Go 1.27.3**, the approved toolchain pin in `go.mod`. The Docker builder us
 1. Get the source with Git:
 
    ```sh
-   git clone https://github.com/skywatch-bsky/ozone-tail.git
+   git clone https://github.com/skywatch-bsky/labeler-tail.git
    ```
 
 2. Enter the source folder:
 
    ```sh
-   cd ozone-tail
+   cd labeler-tail
    ```
 
 3. Download the Go module dependencies:
