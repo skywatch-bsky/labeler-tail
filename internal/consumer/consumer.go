@@ -178,15 +178,15 @@ func (c *Consumer) readLoop(ctx context.Context, conn *websocket.Conn) error {
 func (c *Consumer) handleMessage(ctx context.Context, msgType string, r io.Reader) (bool, error) {
 	switch msgType {
 	case "#labels":
-		var evt comatproto.LabelSubscribeLabels_Labels
-		if err := evt.UnmarshalCBOR(r); err != nil {
+		seq, labels, err := decodeDirectLabels(r)
+		if err != nil {
 			return false, fmt.Errorf("decoding #labels: %w", err)
 		}
-		if err := c.Store.ProcessLabelBatch(ctx, c.Host, c.LabelerDID, evt.Seq, evt.Labels); err != nil {
-			return false, fmt.Errorf("processing label batch seq=%d: %w", evt.Seq, err)
+		if err := c.Store.ProcessLabelBatch(ctx, c.Host, c.LabelerDID, seq, labels); err != nil {
+			return false, fmt.Errorf("processing label batch seq=%d: %w", seq, err)
 		}
-		log.Printf("[%s] processed seq=%d labels=%d", c.Host, evt.Seq, len(evt.Labels))
-		return c.TargetSeq != nil && evt.Seq >= *c.TargetSeq, nil
+		log.Printf("[%s] processed seq=%d labels=%d", c.Host, seq, len(labels))
+		return c.TargetSeq != nil && seq >= *c.TargetSeq, nil
 	case "#info":
 		var info comatproto.LabelSubscribeLabels_Info
 		if err := info.UnmarshalCBOR(r); err != nil {

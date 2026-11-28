@@ -11,7 +11,9 @@ Drain one labeler's history without advancing a cursor beyond uncommitted label 
 - `Store` exposes `ReadDirectCursor(ctx, labelerDID, endpoint)` and `ProcessLabelBatch`. Each batch includes the endpoint, DID, upstream sequence, and labels.
 - Before dialing, read the durable cursor for the exact DID and endpoint pair. It takes precedence over `InitialCursor`.
 - If neither exists, use `cursor=0` for retained replay. Legacy host-only cursors never supply a fallback.
-- Process each binary CBOR batch synchronously before reading another frame.
+- Process each binary CBOR batch synchronously before reading another frame; the bounded relay queue does not apply to direct backfills.
+- Direct `#labels` CBOR envelopes must explicitly contain integer `seq` and array `labels` fields. Missing or malformed fields fail decoding before any store call or target-completion check, leaving cursor and progress unchanged for runner retry.
+- An explicitly present empty labels array is valid and follows normal persistence and target-completion rules. Skip unknown envelope fields for compatibility.
 - With `TargetSeq`, persist the crossing batch before returning success when its sequence reaches or exceeds the target.
 - Before each read, apply `IdleTimeout` when positive. A timeout succeeds only without a target. A timeout below a known target fails.
 - A nil `Dialer` uses the default WebSocket dialer. Tests inject a dialer that trusts their TLS server.

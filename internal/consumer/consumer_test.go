@@ -314,6 +314,94 @@ func TestConsumerRequiresStore(t *testing.T) {
 	}
 }
 
+type rawCBORBody []byte
+
+func (body rawCBORBody) MarshalCBOR(w io.Writer) error {
+	_, err := w.Write(body)
+	return err
+}
+
+func directEnvelopeConsumer(t *testing.T, store Store, body []byte) *Consumer {
+	t.Helper()
+	data := frame(t, "#labels", rawCBORBody(body))
+	c := testConsumer(t, store, func(conn *websocket.Conn, _ *http.Request) {
+		if err := conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
+			t.Errorf("write labels: %v", err)
+			return
+		}
+		waitForClose(conn)
+	})
+	c.TargetSeq = int64ptr(0)
+	return c
+}
+
+func TestMissingSeqFieldRejected(t *testing.T) {
+	// {"labels": []}
+	body := []byte{0xa1, 0x66, 'l', 'a', 'b', 'e', 'l', 's', 0x80}
+	testRejectedDirectEnvelope(t, body, "missing required field seq")
+}
+
+func TestMissingLabelsFieldRejected(t *testing.T) {
+	// {"seq": 7}
+	body := []byte{0xa1, 0x63, 's', 'e', 'q', 0x07}
+	testRejectedDirectEnvelope(t, body, "missing required field labels")
+}
+
+func testRejectedDirectEnvelope(t *testing.T, body []byte, wantError string) {
+	t.Helper()
+	store := &fakeStore{cursor: int64ptr(4)}
+	c := directEnvelopeConsumer(t, store, body)
+	if err := runSession(t, c); err == nil || !strings.Contains(err.Error(), wantError) {
+		t.Fatalf("error=%v, want %q", err, wantError)
+	}
+	if len(store.calls) != 0 {
+		t.Fatalf("invalid envelope persisted: %+v", store.calls)
+	}
+	if *store.cursor != 4 {
+		t.Fatalf("cursor=%d, want unchanged cursor 4", *store.cursor)
+	}
+}
+
+func TestExplicitEmptyLabelsArrayAccepted(t *testing.T) {
+	// {"seq": 7, "labels": []}
+	body := []byte{0xa2, 0x63, 's', 'e', 'q', 0x07, 0x66, 'l', 'a', 'b', 'e', 'l', 's', 0x80}
+	store := &fakeStore{}
+	if err := runSession(t, directEnvelopeConsumer(t, store, body)); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.calls) != 1 || store.calls[0].seq != 7 || len(store.calls[0].labels) != 0 {
+		t.Fatalf("batches=%+v, want one empty batch at seq 7", store.calls)
+	}
+}
+
+func TestUnknownEnvelopeFieldsStillSkipped(t *testing.T) {
+	// {"extra": {"x": [1, true]}, "seq": 7, "labels": []}
+	body := []byte{0xa3, 0x65, 'e', 'x', 't', 'r', 'a', 0xa1, 0x61, 'x', 0x82, 0x01, 0xf5,
+		0x63, 's', 'e', 'q', 0x07, 0x66, 'l', 'a', 'b', 'e', 'l', 's', 0x80}
+	store := &fakeStore{}
+	if err := runSession(t, directEnvelopeConsumer(t, store, body)); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.calls) != 1 || store.calls[0].seq != 7 || len(store.calls[0].labels) != 0 {
+		t.Fatalf("batches=%+v, want one empty batch at seq 7", store.calls)
+	}
+}
+
+func TestMalformedDirectLabelsRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"truncated map", []byte{0xa2, 0x63, 's', 'e', 'q', 0x07}},
+		{"non-integer seq", []byte{0xa2, 0x63, 's', 'e', 'q', 0xf5, 0x66, 'l', 'a', 'b', 'e', 'l', 's', 0x80}},
+		{"wrong-typed labels", []byte{0xa2, 0x63, 's', 'e', 'q', 0x07, 0x66, 'l', 'a', 'b', 'e', 'l', 's', 0xf6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRejectedDirectEnvelope(t, tc.body, "decoding #labels")
+		})
+	}
+}
+
 func TestDecodedLabelsPreserved(t *testing.T) {
 	labels := []*comatproto.LabelDefs_Label{{Src: "did:plc:test", Uri: "did:plc:subject", Val: "test", Cts: "2026-11-28T00:00:00Z"}}
 	var body bytes.Buffer
