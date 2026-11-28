@@ -167,11 +167,13 @@ The relay reader feeds a bounded in-memory queue with a default capacity of 256 
 
 When the queue is full, the reader waits up to the enqueue timeout for space. The default enqueue timeout is 60 seconds, matching the default pong timeout. If this wait expires, the session fails with an overload error and reconnects from the saved cursor. The enqueue timeout, not the socket read deadline, enforces this overload limit. Queued frames that never reach persistence do not advance the cursor. Reconnect requests replay from the saved position, subject to retained history and the completeness limit below.
 
+Direct `#labels` events must contain both `seq` and `labels` in their CBOR envelope. Missing fields or malformed values fail the backfill attempt before storage or completion updates. The backfill runner retries failed attempts within its attempt limit. An explicitly present empty `labels` array remains valid and can advance progress.
+
 A `FutureCursor` error makes the next attempt omit the cursor and start at the live head. This can omit historical events. Relay replay covers retained history only, currently 14 days. Service declaration events update the relay cursor but do not store declarations.
 
 ### Historical completeness limit
 
-The accepted design prioritizes negation safety over completeness. It uses a per-DID sequence guard, called **Option A** in the approved plan. A batch changes labels only when its upstream sequence exceeds the stored applied progress. Older batches still advance their source cursor but do not change labels. This prevents old positive events from restoring labels that later events negated.
+The accepted design prioritizes negation safety over completeness. It uses a per-DID sequence guard. A batch changes labels only when its upstream sequence exceeds the stored applied progress. Older batches still advance their source cursor but do not change labels. This prevents old positive events from restoring labels that later events negated.
 
 The accepted gap case is:
 

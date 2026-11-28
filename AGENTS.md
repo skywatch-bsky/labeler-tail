@@ -41,6 +41,7 @@ Go service that stores AT Protocol labels in PostgreSQL. It resolves configured 
 - Schema initialization adds `direct_labeler_cursors`. Legacy host-only cursor rows remain unchanged and never supply direct resume cursors.
 - Without a scoped cursor, unfinished backfills replay from zero. Existing per-DID progress and completed backfill status remain valid.
 - Direct and relay batches reject nil labels or sources that differ from the batch DID before any writes, including stale batches.
+- Direct `#labels` events require explicit `seq` and `labels` fields before persistence or target completion. Missing or malformed fields fail the attempt for runner retry; an explicit empty labels array remains valid.
 - Relay reading and persistence use a bounded in-memory queue and one ordered worker. Brief storage delays are absorbed; sustained queue saturation ends the session after its enqueue timeout and reconnects from saved progress. See relay context for defaults and cancellation requirements.
 - Relay failures reconnect indefinitely from the saved cursor. Retry delay resets only after a session lasts at least `HealthyAfter` (default 60 seconds) and receives a pong or successfully decodes a binary frame. A handshake or elapsed time alone is not evidence of health.
 - `FutureCursor` causes the next attempt to omit the cursor and start at live head. This can omit historical events.
