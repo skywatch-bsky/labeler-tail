@@ -170,6 +170,25 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, boo
 			cancel()
 		})
 	}
+	// Serialize terminal-frame decoding with ping-failure admission, including
+	// a control write that was already in flight when the frame arrived.
+	var pingMu sync.Mutex
+	pingStopped := make(chan struct{})
+	stopPinging := func() {
+		pingMu.Lock()
+		defer pingMu.Unlock()
+		close(pingStopped)
+	}
+	failPing := func(err error) {
+		pingMu.Lock()
+		defer pingMu.Unlock()
+		select {
+		case <-pingStopped:
+			return
+		default:
+			fail(err)
+		}
+	}
 	metrics.Connected.WithLabelValues(s.RelayHost).Set(1)
 	var helpers sync.WaitGroup
 	helpers.Add(2)
@@ -186,9 +205,16 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, boo
 			select {
 			case <-sessCtx.Done():
 				return
+			case <-pingStopped:
+				return
 			case <-ticker.C:
+				select {
+				case <-pingStopped:
+					return
+				default:
+				}
 				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
-					fail(fmt.Errorf("pinging relay: %w", err))
+					failPing(fmt.Errorf("pinging relay: %w", err))
 					return
 				}
 			}
@@ -200,7 +226,7 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, boo
 	go func() {
 		defer processing.Done()
 		defer close(queue)
-		if err := s.readLoop(sessCtx, conn, queue, enqueueTimeout, &sawFrame); err != nil {
+		if err := s.readLoop(sessCtx, conn, queue, enqueueTimeout, &sawFrame, stopPinging); err != nil {
 			fail(err)
 		}
 	}()
@@ -240,7 +266,7 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, boo
 	return time.Since(started), sawPong.Load() || sawFrame.Load(), sessionErr
 }
 
-func (s *Stream) readLoop(ctx context.Context, conn *websocket.Conn, queue chan<- decodedFrame, timeout time.Duration, sawFrame *atomic.Bool) error {
+func (s *Stream) readLoop(ctx context.Context, conn *websocket.Conn, queue chan<- decodedFrame, timeout time.Duration, sawFrame *atomic.Bool, stopPinging func()) error {
 	for {
 		mt, r, err := conn.NextReader()
 		if err != nil {
@@ -269,6 +295,9 @@ func (s *Stream) readLoop(ctx context.Context, conn *websocket.Conn, queue chan<
 		}
 		if err != nil {
 			return err
+		}
+		if frame.protocol != nil {
+			stopPinging()
 		}
 		sawFrame.Store(true)
 		if ctx.Err() != nil {

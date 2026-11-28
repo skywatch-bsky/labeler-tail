@@ -870,6 +870,14 @@ func TestQueuedFramesDroppedOnSinkErrorDoNotAdvanceCursor(t *testing.T) {
 }
 
 func TestQueuedErrorFrameSurvivesImmediateClose(t *testing.T) {
+	for _, reconnect := range []bool{false, true} {
+		t.Run(map[bool]string{false: "session error", true: "reconnect cursor"}[reconnect], func(t *testing.T) {
+			testQueuedErrorFrameSurvivesImmediateClose(t, reconnect)
+		})
+	}
+}
+
+func testQueuedErrorFrameSurvivesImmediateClose(t *testing.T, reconnect bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sink := newBlockingSink()
@@ -893,12 +901,47 @@ func TestQueuedErrorFrameSurvivesImmediateClose(t *testing.T) {
 		c.Close()
 		close(closed)
 	})
-	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, QueueDepth: 8, Retry: instantRetry()}
-	done := runRelay(t, s, ctx)
-	defer func() { cancel(); awaitRelay(t, done) }()
+	const pingInterval = time.Millisecond
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, QueueDepth: 8, Retry: instantRetry(), PingInterval: pingInterval}
+	done := make(chan error, 1)
+	go func() {
+		if reconnect {
+			done <- s.Run(ctx)
+		} else {
+			cursor := int64(0)
+			_, _, err := s.session(ctx, &cursor)
+			done <- err
+		}
+	}()
+	joined := false
+	defer func() {
+		cancel()
+		if !joined {
+			awaitRelay(t, done)
+		}
+	}()
 	awaitSignal(t, closed)
+	// Keep persistence pending across many ping ticks after the peer closes.
+	// A ping fault must not cancel the context-aware sink during this drain.
+	select {
+	case <-sink.exited:
+		t.Fatal("ping failure canceled the terminal-error drain")
+	case <-time.After(50 * pingInterval):
+	}
 	close(sink.gate)
-	for _, want := range []string{"cursor=0", ""} {
+	if !reconnect {
+		err := awaitRelay(t, done)
+		joined = true
+		var protocolErr *ErrorFrameError
+		if !errors.As(err, &protocolErr) || protocolErr.Code != "FutureCursor" {
+			t.Fatalf("session error=%v, want FutureCursor", err)
+		}
+	}
+	wants := []string{"cursor=0"}
+	if reconnect {
+		wants = append(wants, "")
+	}
+	for _, want := range wants {
 		select {
 		case got := <-queries:
 			if got != want {
