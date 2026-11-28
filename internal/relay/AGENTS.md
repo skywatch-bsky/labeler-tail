@@ -20,7 +20,7 @@ Resolve configured labeler DIDs and maintain one ordered live stream after start
 - Storage atomically commits labels, per-DID applied progress, and relay cursor. Filtered frames still advance the cursor.
 - The relay sequence tracks stream position. The upstream sequence protects a DID's label state. Keep these values distinct.
 - Before each attempt, read the saved cursor again. An absent cursor means `cursor=0`, not live head.
-- Reconnect indefinitely with capped exponential backoff and jitter. Reset retry state only after a healthy session, normally 60 seconds.
+- Reconnect indefinitely with capped exponential backoff and jitter. Reset retry state only when a session lasts at least `HealthyAfter` (default 60 seconds) and receives a pong or successfully decodes a binary frame. A silent open connection does not reset backoff.
 - Cancellation closes the connection. Join the per-session cancellation watcher before returning to prevent goroutine leaks.
 
 ## Gotchas

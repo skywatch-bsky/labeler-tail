@@ -161,7 +161,7 @@ Each labeler gets at most three drain attempts, each limited to 30 minutes. Retr
 
 A known registry target requires a saved cursor or processed batch that reaches the target. A 60-second idle period below that target fails the attempt. Without a known target, a 60-second idle period completes the drain. Exhausted attempts defer that labeler and allow live consumption to start.
 
-Relay failures reconnect indefinitely from the saved relay cursor. With no saved relay cursor, the consumer requests `cursor=0`. Retry delays reset only after a session lasts at least 60 seconds, not after a successful handshake.
+Relay failures reconnect indefinitely from the saved relay cursor. With no saved relay cursor, the consumer requests `cursor=0`. Retry delays reset only after a session lasts at least 60 seconds and shows liveness. Liveness requires a pong response or a successfully decoded frame. A successful handshake or a silent open connection does not reset retry delays.
 
 A `FutureCursor` error makes the next attempt omit the cursor and start at the live head. This can omit historical events. Relay replay covers retained history only, currently 14 days. Service declaration events update the relay cursor but do not store declarations.
 

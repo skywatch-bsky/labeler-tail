@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
@@ -25,11 +26,13 @@ type Sink interface {
 }
 
 type Stream struct {
-	RelayHost    string
-	DIDs         map[string]struct{}
-	Sink         Sink
-	Retry        *backoff.Retry
-	Dialer       *websocket.Dialer
+	RelayHost string
+	DIDs      map[string]struct{}
+	Sink      Sink
+	Retry     *backoff.Retry
+	Dialer    *websocket.Dialer
+	// HealthyAfter requires a session this long plus at least one pong or
+	// decoded frame. A stalled open connection does not reset retry delays.
 	HealthyAfter time.Duration
 	// Nonpositive liveness timings use defaults: 60s for pongs, one third of
 	// that for pings, and 10s for control writes. PingInterval must be shorter
@@ -63,6 +66,7 @@ func (s *Stream) Run(ctx context.Context) error {
 		}
 		cursor, err := s.Sink.ReadRelayCursor(ctx, s.RelayHost)
 		var duration time.Duration
+		var live bool
 		if err == nil {
 			if cursor == nil {
 				zero := int64(0)
@@ -71,12 +75,12 @@ func (s *Stream) Run(ctx context.Context) error {
 			if omitCursor {
 				cursor = nil
 			}
-			duration, err = s.session(ctx, cursor)
+			duration, live, err = s.session(ctx, cursor)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if duration >= healthyAfter {
+		if duration >= healthyAfter && live {
 			retry.Reset()
 		}
 		var frameErr *ErrorFrameError
@@ -92,7 +96,7 @@ func (s *Stream) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, error) {
+func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, bool, error) {
 	pongTimeout := s.PongTimeout
 	if pongTimeout <= 0 {
 		pongTimeout = 60 * time.Second
@@ -102,7 +106,7 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, err
 		pingInterval = pongTimeout / 3
 	}
 	if pingInterval <= 0 || pingInterval >= pongTimeout {
-		return 0, errors.New("relay ping interval must be positive and shorter than pong timeout")
+		return 0, false, errors.New("relay ping interval must be positive and shorter than pong timeout")
 	}
 	writeTimeout := s.WriteTimeout
 	if writeTimeout <= 0 {
@@ -123,16 +127,16 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, err
 		resp.Body.Close()
 	}
 	if err != nil {
-		return 0, fmt.Errorf("dialing relay: %w", err)
+		return 0, false, fmt.Errorf("dialing relay: %w", err)
 	}
 	started := time.Now()
 	if err := conn.SetReadDeadline(time.Now().Add(pongTimeout)); err != nil {
 		conn.Close()
-		return 0, fmt.Errorf("setting relay read deadline: %w", err)
+		return 0, false, fmt.Errorf("setting relay read deadline: %w", err)
 	}
-	// Gorilla runs the pong handler on the reader goroutine. Only pongs, not
-	// application frames, prove that the peer is responding to our probes.
+	var sawPong, sawFrame atomic.Bool
 	conn.SetPongHandler(func(string) error {
+		sawPong.Store(true)
 		return conn.SetReadDeadline(time.Now().Add(pongTimeout))
 	})
 	metrics.Connected.WithLabelValues(s.RelayHost).Set(1)
@@ -177,11 +181,11 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, err
 			s.onSessionEnd()
 		}
 	}()
-	err = s.readLoop(ctx, conn)
-	return time.Since(started), err
+	err = s.readLoop(ctx, conn, &sawFrame)
+	return time.Since(started), sawPong.Load() || sawFrame.Load(), err
 }
 
-func (s *Stream) readLoop(ctx context.Context, conn *websocket.Conn) error {
+func (s *Stream) readLoop(ctx context.Context, conn *websocket.Conn, sawFrame *atomic.Bool) error {
 	for {
 		mt, r, err := conn.NextReader()
 		if err != nil {
@@ -205,10 +209,13 @@ func (s *Stream) readLoop(ctx context.Context, conn *websocket.Conn) error {
 			if err := frame.UnmarshalCBOR(r); err != nil {
 				return fmt.Errorf("decoding relay error: %w", err)
 			}
+			sawFrame.Store(true)
 			return &ErrorFrameError{Code: frame.Error, Message: frame.Message}
 		default:
 			log.Printf("[%s] unknown relay op=%d", s.RelayHost, header.Op)
+			continue
 		}
+		sawFrame.Store(true)
 	}
 }
 

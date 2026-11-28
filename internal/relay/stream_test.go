@@ -30,10 +30,11 @@ type sinkCall struct {
 	labels        []*comatproto.LabelDefs_Label
 }
 type memorySink struct {
-	mu     sync.Mutex
-	cursor *int64
-	calls  []sinkCall
-	fail   bool
+	mu       sync.Mutex
+	cursor   *int64
+	calls    []sinkCall
+	fail     bool
+	recorded chan struct{}
 }
 
 func (m *memorySink) ReadRelayCursor(context.Context, string) (*int64, error) {
@@ -54,6 +55,9 @@ func (m *memorySink) ProcessRelayLabelBatch(_ context.Context, host, did string,
 func (m *memorySink) record(c sinkCall) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.recorded != nil {
+		defer func() { m.recorded <- struct{}{} }()
+	}
 	if m.fail {
 		return errors.New("sink failed")
 	}
@@ -200,7 +204,7 @@ func TestFutureCursorErrorReconnectsWithoutCursor(t *testing.T) {
 func TestReconnectResumesFromSavedCursor(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sink := &memorySink{}
+	sink := &memorySink{recorded: make(chan struct{}, 2)}
 	var queries []string
 	first := relayFrame(t, "#labels", &Labels{Seq: 12, Src: "a", UpstreamSeq: 3})
 	second := relayFrame(t, "#labels", &Labels{Seq: 13, Src: "a", UpstreamSeq: 4})
@@ -208,6 +212,10 @@ func TestReconnectResumesFromSavedCursor(t *testing.T) {
 		queries = append(queries, r.URL.RawQuery)
 		if len(queries) == 1 {
 			c.WriteMessage(websocket.BinaryMessage, first)
+			select {
+			case <-sink.recorded:
+			case <-ctx.Done():
+			}
 		} else {
 			c.WriteMessage(websocket.BinaryMessage, second)
 			c.ReadMessage()
@@ -441,9 +449,17 @@ func testSessionBackoff(t *testing.T, healthy bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sessions := 0
+	sink := &memorySink{recorded: make(chan struct{}, 1)}
+	frame := relayFrame(t, "#labels", &Labels{Seq: 1, Src: "a"})
 	host, dialer := relayServer(t, func(c *websocket.Conn, r *http.Request) {
 		sessions++
 		if healthy && sessions == 3 {
+			c.WriteMessage(websocket.BinaryMessage, frame)
+			select {
+			case <-sink.recorded:
+			case <-ctx.Done():
+				return
+			}
 			timer := time.NewTimer(10 * time.Millisecond)
 			defer timer.Stop()
 			select {
@@ -462,7 +478,7 @@ func testSessionBackoff(t *testing.T, healthy bool) {
 		return nil
 	})
 	ended := 0
-	s := &Stream{RelayHost: host, Dialer: dialer, Sink: &memorySink{}, Retry: retry, HealthyAfter: 5 * time.Millisecond, onSessionEnd: func() { ended++ }}
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, Retry: retry, HealthyAfter: 5 * time.Millisecond, onSessionEnd: func() { ended++ }}
 	awaitRelay(t, runRelay(t, s, ctx))
 	want := []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond}
 	if healthy {
@@ -476,12 +492,16 @@ func TestSinkFailureReconnectsFromPreviousCursor(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	saved := int64(8)
-	sink := &memorySink{cursor: &saved, fail: true}
+	sink := &memorySink{cursor: &saved, fail: true, recorded: make(chan struct{}, 2)}
 	frame := relayFrame(t, "#labels", &Labels{Seq: 9, Src: "a", UpstreamSeq: 2})
 	var queries []string
 	host, dialer := relayServer(t, func(c *websocket.Conn, r *http.Request) {
 		queries = append(queries, r.URL.RawQuery)
 		c.WriteMessage(websocket.BinaryMessage, frame)
+		select {
+		case <-sink.recorded:
+		case <-ctx.Done():
+		}
 	})
 	attempts := 0
 	retry := backoff.New(backoff.Config{}, func(context.Context, time.Duration) error {
@@ -502,6 +522,59 @@ func TestSinkFailureReconnectsFromPreviousCursor(t *testing.T) {
 	}
 	if calls := sink.snapshot(); len(calls) != 1 || calls[0].seq != 9 {
 		t.Fatalf("calls=%+v", calls)
+	}
+}
+
+func TestSilentPeerDoesNotResetBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	host, dialer := relayServer(t, func(c *websocket.Conn, _ *http.Request) {
+		c.SetPingHandler(func(string) error { return nil })
+		c.ReadMessage()
+	})
+	var waits []time.Duration
+	retry := backoff.New(backoff.Config{Base: time.Millisecond, Factor: 2, Cap: time.Second}, func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		if len(waits) == 3 {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: &memorySink{}, Retry: retry, HealthyAfter: 150 * time.Millisecond, PongTimeout: 150 * time.Millisecond, PingInterval: 20 * time.Millisecond}
+	awaitRelay(t, runRelay(t, s, ctx))
+	if want := []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond}; !reflect.DeepEqual(waits, want) {
+		t.Fatalf("waits=%v want=%v", waits, want)
+	}
+}
+
+func TestPongOnlySessionResetsBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var attempts int
+	host, dialer := relayServer(t, func(c *websocket.Conn, _ *http.Request) {
+		attempts++
+		if attempts != 3 {
+			return
+		}
+		// Control frames are processed by ReadMessage, including default pong replies.
+		timer := time.AfterFunc(120*time.Millisecond, func() { c.Close() })
+		defer timer.Stop()
+		c.ReadMessage()
+	})
+	var waits []time.Duration
+	retry := backoff.New(backoff.Config{Base: time.Millisecond, Factor: 2, Cap: time.Second}, func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		if len(waits) == 3 {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: &memorySink{}, Retry: retry, HealthyAfter: 60 * time.Millisecond, PongTimeout: time.Second, PingInterval: 10 * time.Millisecond}
+	awaitRelay(t, runRelay(t, s, ctx))
+	if want := []time.Duration{time.Millisecond, 2 * time.Millisecond, time.Millisecond}; !reflect.DeepEqual(waits, want) {
+		t.Fatalf("waits=%v want=%v", waits, want)
 	}
 }
 
