@@ -29,6 +29,25 @@ CREATE TABLE IF NOT EXISTS label_consumer_cursors (
     cursor       BIGINT NOT NULL,
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS relay_cursors (
+    relay_host TEXT PRIMARY KEY,
+    cursor     BIGINT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS labeler_backfill_status (
+    did        TEXT PRIMARY KEY,
+    endpoint   TEXT NOT NULL,
+    complete   BOOLEAN NOT NULL DEFAULT false,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS labeler_progress (
+    did          TEXT PRIMARY KEY,
+    upstream_seq BIGINT NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 `
 
 func Connect(ctx context.Context, dsn string) (*pgxpool.Pool, error) {

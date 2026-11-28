@@ -1,30 +1,49 @@
-// pattern: Mixed (needs refactoring)
+// pattern: Imperative Shell
 package consumer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/url"
+	"time"
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/gorilla/websocket"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/skywatch-bsky/label-consumer/internal/metrics"
-	"github.com/skywatch-bsky/label-consumer/internal/storage"
 )
 
-// Consumer uses InitialCursor only when no stored cursor exists. Nil starts without a cursor.
-type Consumer struct {
-	Host          string
-	Pool          *pgxpool.Pool
-	InitialCursor *int64
+// Store persists each ordered batch and its cursor atomically.
+type Store interface {
+	ReadCursor(ctx context.Context, labelerHost string) (*int64, error)
+	ProcessLabelBatch(ctx context.Context, labelerHost, labelerDID string, seq int64, labels []*comatproto.LabelDefs_Label) error
 }
 
+// Consumer uses InitialCursor only when no stored cursor exists. Nil falls back to
+// cursor zero so a fresh backfill replays retained history rather than going live.
+type Consumer struct {
+	Host          string
+	LabelerDID    string
+	Store         Store
+	InitialCursor *int64
+	TargetSeq     *int64
+	IdleTimeout   time.Duration
+	Dialer        *websocket.Dialer
+	onSessionEnd  func()
+}
+
+// Run performs one backfill subscription session. The runner owns retries and
+// wall-clock deadlines; this session stops after persisting its target batch or,
+// without a target, when the stream becomes idle.
 func (c *Consumer) Run(ctx context.Context) error {
+	if c.Store == nil {
+		return errors.New("consumer store is required")
+	}
 	cursor, err := c.resolveCursor(ctx)
 	if err != nil {
 		return fmt.Errorf("resolving cursor: %w", err)
@@ -39,20 +58,41 @@ func (c *Consumer) Run(ctx context.Context) error {
 		metrics.Connected.WithLabelValues(c.Host).Set(0)
 	}()
 
-	log.Printf("[%s] connected, cursor=%v", c.Host, cursor)
+	sessionDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			conn.Close()
+		case <-sessionDone:
+		}
+	}()
+	defer func() {
+		close(sessionDone)
+		<-watcherDone
+		if c.onSessionEnd != nil {
+			c.onSessionEnd()
+		}
+	}()
 
+	log.Printf("[%s] connected, cursor=%v", c.Host, cursor)
 	return c.readLoop(ctx, conn)
 }
 
 func (c *Consumer) resolveCursor(ctx context.Context) (*int64, error) {
-	cursor, err := storage.ReadCursor(ctx, c.Pool, c.Host)
+	cursor, err := c.Store.ReadCursor(ctx, c.Host)
 	if err != nil {
 		return nil, err
 	}
 	if cursor != nil {
 		return cursor, nil
 	}
-	return c.InitialCursor, nil
+	if c.InitialCursor != nil {
+		return c.InitialCursor, nil
+	}
+	zero := int64(0)
+	return &zero, nil
 }
 
 func (c *Consumer) dial(ctx context.Context, cursor *int64) (*websocket.Conn, error) {
@@ -67,8 +107,15 @@ func (c *Consumer) dial(ctx context.Context, cursor *int64) (*websocket.Conn, er
 		u.RawQuery = q.Encode()
 	}
 
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, u.String(), nil)
+	dialer := c.Dialer
+	if dialer == nil {
+		dialer = websocket.DefaultDialer
+	}
+	conn, response, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
+		if response != nil && response.Body != nil {
+			response.Body.Close()
+		}
 		return nil, err
 	}
 	metrics.Connected.WithLabelValues(c.Host).Set(1)
@@ -76,17 +123,23 @@ func (c *Consumer) dial(ctx context.Context, cursor *int64) (*websocket.Conn, er
 }
 
 func (c *Consumer) readLoop(ctx context.Context, conn *websocket.Conn) error {
-	// Closing the connection unblocks NextReader when the context is canceled.
-	go func() {
-		<-ctx.Done()
-		conn.Close()
-	}()
-
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.IdleTimeout > 0 {
+			if err := conn.SetReadDeadline(time.Now().Add(c.IdleTimeout)); err != nil {
+				return fmt.Errorf("setting read deadline: %w", err)
+			}
+		}
 		mt, r, err := conn.NextReader()
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() && c.TargetSeq == nil {
+				return nil
 			}
 			return fmt.Errorf("reading message: %w", err)
 		}
@@ -103,8 +156,12 @@ func (c *Consumer) readLoop(ctx context.Context, conn *websocket.Conn) error {
 
 		switch header.Op {
 		case events.EvtKindMessage:
-			if err := c.handleMessage(ctx, header.MsgType, r); err != nil {
+			drained, err := c.handleMessage(ctx, header.MsgType, r)
+			if err != nil {
 				return err
+			}
+			if drained {
+				return nil
 			}
 		case events.EvtKindErrorFrame:
 			var errframe events.ErrorFrame
@@ -118,21 +175,22 @@ func (c *Consumer) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	}
 }
 
-func (c *Consumer) handleMessage(ctx context.Context, msgType string, r io.Reader) error {
+func (c *Consumer) handleMessage(ctx context.Context, msgType string, r io.Reader) (bool, error) {
 	switch msgType {
 	case "#labels":
 		var evt comatproto.LabelSubscribeLabels_Labels
 		if err := evt.UnmarshalCBOR(r); err != nil {
-			return fmt.Errorf("decoding #labels: %w", err)
+			return false, fmt.Errorf("decoding #labels: %w", err)
 		}
-		if err := storage.ProcessLabelBatch(ctx, c.Pool, c.Host, evt.Seq, evt.Labels); err != nil {
-			return fmt.Errorf("processing label batch seq=%d: %w", evt.Seq, err)
+		if err := c.Store.ProcessLabelBatch(ctx, c.Host, c.LabelerDID, evt.Seq, evt.Labels); err != nil {
+			return false, fmt.Errorf("processing label batch seq=%d: %w", evt.Seq, err)
 		}
 		log.Printf("[%s] processed seq=%d labels=%d", c.Host, evt.Seq, len(evt.Labels))
+		return c.TargetSeq != nil && evt.Seq >= *c.TargetSeq, nil
 	case "#info":
 		var info comatproto.LabelSubscribeLabels_Info
 		if err := info.UnmarshalCBOR(r); err != nil {
-			return fmt.Errorf("decoding #info: %w", err)
+			return false, fmt.Errorf("decoding #info: %w", err)
 		}
 		msg := ""
 		if info.Message != nil {
@@ -142,5 +200,5 @@ func (c *Consumer) handleMessage(ctx context.Context, msgType string, r io.Reade
 	default:
 		log.Printf("[%s] unhandled message type: %s", c.Host, msgType)
 	}
-	return nil
+	return false, nil
 }

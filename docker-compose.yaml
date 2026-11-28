@@ -17,8 +17,10 @@ services:
 
   label-consumer:
     build: .
+    volumes:
+      - ./labelers.yaml:/etc/label-consumer/labelers.yaml:ro
     environment:
-      LABEL_CONSUMER_LABELERS: '["ozone.skywatch.blue"]'
+      LABEL_CONSUMER_CONFIG: /etc/label-consumer/labelers.yaml
       LABEL_CONSUMER_POSTGRES_DSN: "postgres://labelconsumer:labelconsumer@postgres:5432/labels?sslmode=disable"
     ports:
       - "9090:9090"

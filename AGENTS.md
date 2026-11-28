@@ -3,30 +3,46 @@
 Last verified: 2026-11-28
 
 ## Project
-Go service that consumes AT Protocol label subscriptions and stores current labels and per-host cursors in PostgreSQL. The module is `github.com/skywatch-bsky/label-consumer`; `go.mod` requires Go 1.25.0. Core dependencies are Indigo CBOR types, Gorilla WebSocket, pgx v5, Prometheus, and errgroup.
+Go service that stores AT Protocol labels in PostgreSQL. It resolves configured labeler DIDs, backfills their direct streams, then consumes one community relay stream. The module is `github.com/skywatch-bsky/label-consumer`. The approved toolchain pin is Go 1.27.3, including the Docker builder. Core dependencies include Indigo, Gorilla WebSocket, pgx v5, Prometheus, errgroup, and yaml.v3. The relay is a network dependency, not a Go module dependency.
 
 ## Commands
 - `go build ./...` — compile all packages.
-- `go test ./...` — run package tests; no test files currently exist.
-- `go vet ./...` — run Go static checks.
-- `go run .` — run against configured labelers and PostgreSQL; this writes to the database.
-- `docker build -t label-consumer .` — build the static Linux executable and nonroot runtime image.
+- `go vet ./...` — run static checks.
+- `go test ./...` — run tests. Storage integration tests skip without `TEST_POSTGRES_DSN`.
+- `docker compose up -d --wait postgres` — start the test database and wait for readiness.
+- With `TEST_POSTGRES_DSN` supplied through the environment, `go test ./...` includes storage integration tests. Final verification requires these tests without skips.
+- `go run .` — start the configured service. This writes to PostgreSQL and contacts labelers and the relay.
+- `docker build -t label-consumer .` — build the executable and nonroot runtime image.
+- `docker compose config --quiet` — validate deployment configuration without printing its DSN.
 
 ## Structure
-- `main.go` — configuration, schema initialization, signal handling, and concurrent service lifecycle.
-- `internal/config/` — environment parsing.
-- `internal/consumer/` — subscription protocol and cursor selection; see its `AGENTS.md`.
-- `internal/storage/` — schema and atomic persistence; see its `AGENTS.md`.
+- `main.go` — configuration, database/schema setup, adapter construction, and signal context.
+- `internal/app/` — metrics listener and sequential resolve → backfill → single live stream orchestration.
+- `internal/config/` — YAML DID list and environment validation.
+- `internal/backoff/` — capped exponential retry delays with jitter and cancellation-aware sleep. Each worker owns its retry state.
+- `internal/consumer/` — one direct-labeler backfill session. See its `AGENTS.md`.
+- `internal/backfill/` — bounded startup drains, retries, completion status, and deferral. See its `AGENTS.md`.
+- `internal/relay/` — registry resolution, CBOR frames, and reconnecting live subscription. See its `AGENTS.md`.
+- `internal/storage/` — additive schema, atomic label/progress/cursor writes, and adapters. See its `AGENTS.md`.
 - `internal/metrics/` — globally registered Prometheus collectors.
-- `Dockerfile`, `docker-compose.yaml` — container build and deployment setup.
+- `labelers.yaml.example`, `docker-compose.yaml`, `Dockerfile` — operator configuration and container deployment.
 
-## Configuration and Runtime
-- `LABEL_CONSUMER_LABELERS` is required: a JSON array of nonempty host strings. The consumer constructs the `wss` URL, so supply hosts rather than full URLs.
-- `LABEL_CONSUMER_POSTGRES_DSN` is required. `LABEL_CONSUMER_INITIAL_CURSOR` is optional and parsed as an `int64`.
-- Startup connects to PostgreSQL and ensures the schema before starting one consumer per configured entry and the HTTP `/metrics` endpoint on port 9090.
-- Consumers and the metrics server share an errgroup context. A returned error cancels peer services; no automatic reconnection loop exists.
+## Configuration and runtime
+- `LABEL_CONSUMER_CONFIG` defaults to `labelers.yaml`. The YAML file contains a nonempty bare sequence of DID strings.
+- `LABEL_CONSUMER_POSTGRES_DSN` is required. `LABEL_CONSUMER_RELAY` defaults to `relay.labeler.community` and accepts a bare host only.
+- `LABEL_CONSUMER_LABELERS` and `LABEL_CONSUMER_INITIAL_CURSOR` are no longer supported.
+- Startup connects to PostgreSQL and initializes the schema before the app starts its metrics listener on port 9090.
+- Registry resolution retries until success or cancellation. Missing or disabled DIDs produce warnings, not startup failure.
+- All resolved labelers reach completed or deferred backfill status before the single live relay stream starts.
+- Completed backfills persist across restarts. Deferred backfills retry on restart. Adding a DID requires a restart.
+- Relay failures reconnect indefinitely from the saved cursor. Retry delay resets only after a healthy session, not a successful handshake.
+- `FutureCursor` causes the next attempt to omit the cursor and start at live head. This can omit historical events.
+- The per-DID sequence guard prevents stale replay from restoring negated labels. It can permanently omit labels in an overtaken gap. See storage/backfill context.
 
-## Working Boundaries
-Keep protocol handling in `consumer`, SQL persistence in `storage`, and startup orchestration in `main.go`. Preserve atomic label/cursor persistence when changing either side of that boundary.
+## Metrics
+`/metrics` exposes `label_consumer_*` collectors. `LabelsProcessed` uses the labeler DID as its `labeler_host` value. `Connected` and `CursorValue` use connection hosts: direct endpoints during backfill, the relay host during live consumption. `Reconnects` exposes `label_consumer_reconnects_total` with the `source` label. Storage metrics update before commit and are not proof of durable state.
 
-Use configuration names, not credential values, in documentation and diagnostics. Verify secret configuration by presence only; keep DSNs and secret-bearing environment files out of output and version control. Provision ignored secret files with restrictive permissions before populating them.
+## Working boundaries
+Keep stream framing in consumer/relay, SQL in storage, and startup order in app. Consuming packages own their interfaces. Storage adapters satisfy interfaces structurally without importing those packages. Place compile-time adapter assertions in app or tests. Preserve atomic label/progress/cursor persistence and additive schema initialization.
+
+Use configuration names, not credential values, in documentation and diagnostics. Verify secret configuration by presence only. Keep DSNs and secret-bearing environment files out of output and version control. Verify ignore rules and provision restrictive file permissions before populating secret files. Preserve the existing Compose database credentials only as local development defaults, not production guidance.

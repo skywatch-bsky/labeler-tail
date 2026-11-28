@@ -1,54 +1,41 @@
-// pattern: Mixed (needs refactoring)
+// pattern: Imperative Shell
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 )
 
 type Config struct {
-	Labelers      []string
-	PostgresDSN   string
-	InitialCursor *int64
+	LabelerDIDs []string
+	PostgresDSN string
+	RelayHost   string
+	ConfigPath  string
 }
 
 func Load() (*Config, error) {
-	labelersJSON := os.Getenv("LABEL_CONSUMER_LABELERS")
-	if labelersJSON == "" {
-		return nil, fmt.Errorf("LABEL_CONSUMER_LABELERS is required")
+	path := os.Getenv("LABEL_CONSUMER_CONFIG")
+	if path == "" {
+		path = "labelers.yaml"
 	}
-
-	var labelers []string
-	if err := json.Unmarshal([]byte(labelersJSON), &labelers); err != nil {
-		return nil, fmt.Errorf("parsing LABEL_CONSUMER_LABELERS: %w", err)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read labeler config %q: %w", path, err)
 	}
-	if len(labelers) == 0 {
-		return nil, fmt.Errorf("LABEL_CONSUMER_LABELERS must contain at least one labeler")
+	dids, err := parseLabelers(data, path)
+	if err != nil {
+		return nil, err
 	}
-	for i, l := range labelers {
-		if l == "" {
-			return nil, fmt.Errorf("LABEL_CONSUMER_LABELERS[%d] is empty", i)
-		}
-	}
-
 	dsn := os.Getenv("LABEL_CONSUMER_POSTGRES_DSN")
-	if dsn == "" {
-		return nil, fmt.Errorf("LABEL_CONSUMER_POSTGRES_DSN is required")
+	if err := validateDSN(dsn); err != nil {
+		return nil, err
 	}
-
-	cfg := &Config{
-		Labelers:    labelers,
-		PostgresDSN: dsn,
+	host := os.Getenv("LABEL_CONSUMER_RELAY")
+	if host == "" {
+		host = "relay.labeler.community"
 	}
-
-	if cursorStr := os.Getenv("LABEL_CONSUMER_INITIAL_CURSOR"); cursorStr != "" {
-		var cursor int64
-		if _, err := fmt.Sscanf(cursorStr, "%d", &cursor); err != nil {
-			return nil, fmt.Errorf("parsing LABEL_CONSUMER_INITIAL_CURSOR: %w", err)
-		}
-		cfg.InitialCursor = &cursor
+	if err := validateRelay(host); err != nil {
+		return nil, err
 	}
-
-	return cfg, nil
+	return &Config{LabelerDIDs: dids, PostgresDSN: dsn, RelayHost: host, ConfigPath: path}, nil
 }

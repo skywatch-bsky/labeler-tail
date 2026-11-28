@@ -13,26 +13,40 @@ import (
 	"github.com/skywatch-bsky/label-consumer/internal/metrics"
 )
 
-// ProcessLabelBatch commits label changes and the cursor in one transaction, so a saved cursor never skips uncommitted labels.
-func ProcessLabelBatch(ctx context.Context, pool *pgxpool.Pool, labelerHost string, seq int64, labels []*comatproto.LabelDefs_Label) error {
+// ProcessLabelBatch commits fresh label changes, per-DID progress, and the host
+// cursor in one transaction. Stale batches save the cursor without applying labels.
+func ProcessLabelBatch(ctx context.Context, pool *pgxpool.Pool, labelerHost, labelerDID string, seq int64, labels []*comatproto.LabelDefs_Label) error {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
-	for _, label := range labels {
-		neg := label.Neg != nil && *label.Neg
-		if neg {
-			if err := deleteLabel(ctx, tx, label); err != nil {
-				return fmt.Errorf("deleting label: %w", err)
+	progress, err := lockProgress(ctx, tx, labelerDID)
+	if err != nil {
+		return err
+	}
+	if seq > progress {
+		for _, label := range labels {
+			if label == nil {
+				return fmt.Errorf("applying label: nil label")
 			}
-			metrics.LabelsProcessed.WithLabelValues(labelerHost, "delete").Inc()
-		} else {
-			if err := upsertLabel(ctx, tx, label); err != nil {
-				return fmt.Errorf("upserting label: %w", err)
+			neg := label.Neg != nil && *label.Neg
+			if neg {
+				if err := deleteLabel(ctx, tx, label); err != nil {
+					return fmt.Errorf("deleting label: %w", err)
+				}
+				metrics.LabelsProcessed.WithLabelValues(labelerDID, "delete").Inc()
+			} else {
+				if err := upsertLabel(ctx, tx, label); err != nil {
+					return fmt.Errorf("upserting label: %w", err)
+				}
+				metrics.LabelsProcessed.WithLabelValues(labelerDID, "upsert").Inc()
 			}
-			metrics.LabelsProcessed.WithLabelValues(labelerHost, "upsert").Inc()
+		}
+
+		if _, err := tx.Exec(ctx, "UPDATE labeler_progress SET upstream_seq = $2, updated_at = now() WHERE did = $1", labelerDID, seq); err != nil {
+			return fmt.Errorf("updating labeler progress: %w", err)
 		}
 	}
 

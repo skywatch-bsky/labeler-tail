@@ -4,6 +4,11 @@ package metrics
 import "github.com/prometheus/client_golang/prometheus"
 
 var (
+	Reconnects = prometheus.NewCounterVec(
+		prometheus.CounterOpts{Name: "label_consumer_reconnects_total", Help: "Total number of reconnect attempts"},
+		[]string{"source"},
+	)
+
 	LabelsProcessed = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "label_consumer_labels_processed_total",
@@ -30,5 +35,5 @@ var (
 )
 
 func init() {
-	prometheus.MustRegister(LabelsProcessed, Connected, CursorValue)
+	prometheus.MustRegister(LabelsProcessed, Connected, CursorValue, Reconnects)
 }
