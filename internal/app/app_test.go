@@ -123,7 +123,7 @@ func (s backfillTestStore) GetBackfillStatus(context.Context, string) (*storage.
 	return nil, nil
 }
 
-func (s backfillTestStore) ReadCursor(context.Context, string) (*int64, error) {
+func (s backfillTestStore) ReadDirectCursor(context.Context, string, string) (*int64, error) {
 	return nil, nil
 }
 

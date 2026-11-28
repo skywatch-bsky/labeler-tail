@@ -32,7 +32,7 @@ type fakeStore struct {
 	calls    []batchCall
 }
 
-func (s *fakeStore) ReadCursor(context.Context, string) (*int64, error) {
+func (s *fakeStore) ReadDirectCursor(context.Context, string, string) (*int64, error) {
 	return s.cursor, s.readErr
 }
 

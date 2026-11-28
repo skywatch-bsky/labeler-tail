@@ -133,7 +133,9 @@ The repository ignores `labelers.yaml`, which contains DIDs rather than credenti
 | `LABEL_CONSUMER_POSTGRES_DSN` | Required PostgreSQL connection string. Supply it securely. | None. Compose supplies local development settings. |
 | `LABEL_CONSUMER_RELAY` | Relay host only, without a scheme or path. | `relay.labeler.community` |
 
-`LABEL_CONSUMER_LABELERS` and `LABEL_CONSUMER_INITIAL_CURSOR` are no longer supported. Replace the old JSON host list with the YAML DID list. Saved database cursors determine replay positions.
+`LABEL_CONSUMER_LABELERS` and `LABEL_CONSUMER_INITIAL_CURSOR` are no longer supported. Replace the old JSON host list with the YAML DID list. Direct backfills use saved cursors for the matching DID and endpoint.
+
+Schema initialization retains legacy host-only cursors in `label_consumer_cursors` but does not copy them to `direct_labeler_cursors`. Those rows cannot identify the consumed DID, so direct backfills never trust them as a fallback. Incomplete backfills may repeat retained history after an upgrade. Existing per-DID applied progress and completed backfill status remain unchanged. Replay still cannot recover the gaps described under [historical completeness](#historical-completeness-limit).
 
 The consumer reads configuration at startup. To add a DID, edit `labelers.yaml`, then restart the consumer:
 
@@ -153,7 +155,9 @@ The new DID enters the startup history phase. A restart also retries deferred hi
 
 Registry failures retry until success or shutdown. Missing or disabled DIDs produce warnings rather than startup failure.
 
-Backfill resumes from the saved direct endpoint cursor, or requests `cursor=0` when no cursor exists. Each labeler gets at most three drain attempts, each limited to 30 minutes. Retry waits use capped exponential delays with jitter. Database status operations have no separate attempt deadline, so the whole startup phase has no strict time limit.
+Backfill resumes from the saved direct cursor for the resolved DID and endpoint. Without a cursor for that pair, it requests `cursor=0`. A different DID at the same endpoint, or the same DID at a new endpoint, cannot reuse that cursor.
+
+Each labeler gets at most three drain attempts, each limited to 30 minutes. Retry waits use capped exponential delays with jitter. Database status operations have no separate attempt deadline, so the whole startup phase has no strict time limit.
 
 A known registry target requires a saved cursor or processed batch that reaches the target. A 60-second idle period below that target fails the attempt. Without a known target, a 60-second idle period completes the drain. Exhausted attempts defer that labeler and allow live consumption to start.
 
@@ -190,7 +194,9 @@ The Prometheus endpoint is <http://localhost:9090/metrics>.
 
 Storage metrics update before transaction commit. They can reflect failed transactions and do not prove durable state. Stale batches do not increment the processed-label counter. A relay cursor can advance for filtered label sources and service events without adding labels.
 
-`labels` stores current labels. `label_consumer_cursors` stores direct endpoint positions, and `relay_cursors` stores relay positions. `labeler_backfill_status` records completed backfills. `labeler_progress` stores each DID's highest applied upstream sequence. Label effects, applied progress, and the source cursor commit atomically.
+`labels` stores current labels. `direct_labeler_cursors` stores direct positions keyed by `(labeler_did, endpoint)`. `label_consumer_cursors` retains legacy host-only positions that direct backfills no longer use. `relay_cursors` stores relay positions keyed by relay host.
+
+`labeler_backfill_status` records completed backfills. `labeler_progress` stores each DID's highest applied upstream sequence. Label effects, applied progress, and the source cursor commit atomically. See [direct backfill cursor identity](docs/direct-backfill-cursors.md) for the storage and upgrade details.
 
 ## Manual live smoke test
 

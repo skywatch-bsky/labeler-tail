@@ -35,6 +35,10 @@ Go service that stores AT Protocol labels in PostgreSQL. It resolves configured 
 - Registry resolution retries until success or cancellation. Missing or disabled DIDs produce warnings, not startup failure.
 - All resolved labelers reach completed or deferred backfill status before the single live relay stream starts.
 - Completed backfills persist across restarts. Deferred backfills retry on restart. Adding a DID requires a restart.
+- Direct cursors use the labeler DID and endpoint together. Relay cursors remain keyed by relay host.
+- Schema initialization adds `direct_labeler_cursors`. Legacy host-only cursor rows remain unchanged and never supply direct resume cursors.
+- Without a scoped cursor, unfinished backfills replay from zero. Existing per-DID progress and completed backfill status remain valid.
+- Direct and relay batches reject nil labels or sources that differ from the batch DID before any writes, including stale batches.
 - Relay failures reconnect indefinitely from the saved cursor. Retry delay resets only after a healthy session, not a successful handshake.
 - `FutureCursor` causes the next attempt to omit the cursor and start at live head. This can omit historical events.
 - The per-DID sequence guard prevents stale replay from restoring negated labels. It can permanently omit labels in an overtaken gap. See storage/backfill context.

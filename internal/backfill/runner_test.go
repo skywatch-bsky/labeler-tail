@@ -39,7 +39,7 @@ func (s *fakeStore) GetBackfillStatus(ctx context.Context, _ string) (*storage.B
 	return s.status, s.statusErr
 }
 
-func (s *fakeStore) ReadCursor(ctx context.Context, _ string) (*int64, error) {
+func (s *fakeStore) ReadDirectCursor(ctx context.Context, _, _ string) (*int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.contexts = append(s.contexts, ctx)
@@ -107,6 +107,41 @@ func TestStoredCursorAtTargetCompletesImmediately(t *testing.T) {
 				t.Fatalf("err=%v sessions=%d completions=%v", err, created, store.completed)
 			}
 		})
+	}
+}
+
+func TestStoredCursorRecheckedAfterSessionError(t *testing.T) {
+	for _, saveOnAttempt := range []int{1, 2} {
+		for _, cursor := range []int64{42, 43} {
+			t.Run(fmt.Sprintf("attempt_%d/cursor_%d", saveOnAttempt, cursor), func(t *testing.T) {
+				output := captureLogs(t)
+				store := &fakeStore{}
+				attempts := 0
+				parent := t.Context()
+				err := Run(parent, Config{}, store, []relay.ResolvedLabeler{testLabeler()}, func(SessionConfig) Session {
+					attempts++
+					return sessionFunc(func(context.Context) error {
+						if attempts == saveOnAttempt {
+							store.mu.Lock()
+							store.cursor = &cursor
+							store.mu.Unlock()
+						}
+						return errors.New("session failed after saving progress")
+					})
+				}, retryConfig(), noSleep)
+				if err != nil || attempts != saveOnAttempt || !reflect.DeepEqual(store.completed, []completion{{"did:plc:example", "labeler.example"}}) {
+					t.Fatalf("err=%v attempts=%d completions=%v", err, attempts, store.completed)
+				}
+				if strings.Contains(output.String(), "deferred") {
+					t.Fatalf("completed backfill was deferred: %s", output.String())
+				}
+				for _, ctx := range store.contexts {
+					if ctx != parent {
+						t.Fatal("store operation did not use parent context")
+					}
+				}
+			})
+		}
 	}
 }
 

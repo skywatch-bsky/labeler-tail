@@ -7,11 +7,14 @@ Retrieve retained origin history before one live relay subscription starts. Boun
 
 ## Contracts
 - `Run` accepts resolved labelers, a store, a session factory, retry configuration, and injectable sleep.
-- `Store` exposes `GetBackfillStatus`, `MarkBackfillComplete`, and endpoint `ReadCursor`. Sessions expose `Run(ctx)`.
+- `Store` exposes `GetBackfillStatus`, `MarkBackfillComplete`, and `ReadDirectCursor(ctx, did, endpoint)`. Sessions expose `Run(ctx)`.
 - Run labelers concurrently. Each labeler owns its retry state. Each session uses the consumer-owned label store interface.
-- Skip a DID with completed status. If its saved endpoint cursor already reaches a known target, record completion without a connection.
+- Skip a DID with completed status, even if its endpoint changed.
+- Before each attempt, read the cursor for the exact DID and endpoint pair. Only that cursor can satisfy the target shortcut.
+- If that cursor reaches a known target, record completion without a connection.
 - Otherwise create a fresh session per attempt. Use `InitialCursor=0`, the resolved DID/endpoint, and the registry target.
-- A durable endpoint cursor takes precedence over the initial cursor. Resume failed drains instead of discarding saved progress.
+- A durable DID+endpoint cursor takes precedence over the initial cursor. Resume failed drains instead of discarding saved progress.
+- Legacy host-only cursors cannot satisfy the target or resume a session. Without a scoped cursor, unfinished backfills replay from zero.
 - Normalize zero configuration to `MaxDrain=30m` and `IdleTimeout=60s`. Allow at most three attempts per labeler.
 - Derive the attempt deadline before session construction. Cancel its context on every exit path.
 - A known target requires a persisted crossing batch. Idle below the target fails. Without a target, idle completes the drain.
@@ -21,7 +24,8 @@ Retrieve retained origin history before one live relay subscription starts. Boun
 ## Invariants
 - App waits for every resolved DID to finish or defer before starting the single live relay stream.
 - Only parent cancellation aborts the whole backfill phase. Attempt deadlines count as failures, not parent cancellation.
-- Labels, per-DID applied progress, and endpoint cursor commit atomically through storage.
+- Labels, per-DID applied progress, and the DID+endpoint cursor commit atomically through storage.
+- Invalid batch sources fail without changing labels, progress, or cursor. Source validation also applies to stale batches.
 - Status/cursor/completion database calls use the parent context, not the attempt deadline. The complete startup phase has no strict wall-clock bound.
 
 ## Accepted completeness limit

@@ -20,7 +20,7 @@ import (
 
 // Store persists each ordered batch and its cursor atomically.
 type Store interface {
-	ReadCursor(ctx context.Context, labelerHost string) (*int64, error)
+	ReadDirectCursor(ctx context.Context, labelerDID, endpoint string) (*int64, error)
 	ProcessLabelBatch(ctx context.Context, labelerHost, labelerDID string, seq int64, labels []*comatproto.LabelDefs_Label) error
 }
 
@@ -81,7 +81,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 }
 
 func (c *Consumer) resolveCursor(ctx context.Context) (*int64, error) {
-	cursor, err := c.Store.ReadCursor(ctx, c.Host)
+	cursor, err := c.Store.ReadDirectCursor(ctx, c.LabelerDID, c.Host)
 	if err != nil {
 		return nil, err
 	}

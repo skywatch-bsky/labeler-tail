@@ -50,6 +50,7 @@ func newStorageTest(t *testing.T) *storageTest {
 		defer cleanupCancel()
 		for _, query := range []string{
 			"DELETE FROM labels WHERE src = $1", "DELETE FROM labeler_progress WHERE did = $1", "DELETE FROM labeler_backfill_status WHERE did = $1",
+			"DELETE FROM direct_labeler_cursors WHERE labeler_did = $1",
 		} {
 			if _, err := pool.Exec(cleanupCtx, query, s.did); err != nil {
 				t.Errorf("cleanup: %v", err)
@@ -244,7 +245,7 @@ func TestBackfillStatusRoundTrip(t *testing.T) {
 			t.Fatalf("status = %+v", got)
 		}
 	}
-	cursor, err := store.ReadCursor(s.ctx, s.host)
+	cursor, err := store.ReadDirectCursor(s.ctx, s.did, s.host)
 	requireOK(t, err)
 	if cursor != nil {
 		t.Fatal("marking complete changed direct cursor")
@@ -268,7 +269,7 @@ func TestProcessLabelBatchRollback(t *testing.T) {
 	if err := ProcessLabelBatch(s.ctx, s.pool, s.host, s.did, 10, []*comatproto.LabelDefs_Label{s.label(true), bad}); err == nil {
 		t.Fatal("invalid timestamp accepted")
 	}
-	cursor, err := ReadCursor(s.ctx, s.pool, s.host)
+	cursor, err := ReadDirectCursor(s.ctx, s.pool, s.did, s.host)
 	requireOK(t, err)
 	if cursor == nil || *cursor != 5 {
 		t.Fatalf("direct cursor = %v", cursor)
@@ -291,7 +292,7 @@ func TestStaleDirectBatchSkippedNoResurrection(t *testing.T) {
 	requireOK(t, ProcessRelayLabelBatch(s.ctx, s.pool, s.relay, s.did, 20, 100, []*comatproto.LabelDefs_Label{s.label(true)}))
 	requireOK(t, store.ProcessLabelBatch(s.ctx, s.host, s.did, 10, []*comatproto.LabelDefs_Label{s.label(false)}))
 	s.assertState(t, 0, 20, 100)
-	cursor, err := store.ReadCursor(s.ctx, s.host)
+	cursor, err := store.ReadDirectCursor(s.ctx, s.did, s.host)
 	requireOK(t, err)
 	if cursor == nil || *cursor != 10 {
 		t.Fatalf("stale direct cursor = %v", cursor)
@@ -310,6 +311,89 @@ func TestDeferredBackfillGapRemainsSkippedAfterRelayProgress(t *testing.T) {
 			requireOK(t, ProcessLabelBatch(s.ctx, s.pool, s.host, s.did, seq, []*comatproto.LabelDefs_Label{s.label(false)}))
 		}
 		s.assertState(t, 0, 30, 101)
+	}
+}
+
+func TestLabelBatchesRejectInvalidSourcesAtomically(t *testing.T) {
+	for _, path := range []string{"direct", "relay"} {
+		for _, state := range []string{"absent", "fresh", "equal", "stale"} {
+			for _, invalid := range []string{"nil", "empty-source", "foreign-positive", "foreign-negation"} {
+				t.Run(path+"/"+state+"/"+invalid, func(t *testing.T) {
+					s := newStorageTest(t)
+					foreign := newStorageTest(t)
+					requireOK(t, ProcessLabelBatch(foreign.ctx, foreign.pool, foreign.host, foreign.did, 1, []*comatproto.LabelDefs_Label{foreign.label(false)}))
+
+					apply := func(seq, cursor int64, labels []*comatproto.LabelDefs_Label) error {
+						if path == "direct" {
+							return ProcessLabelBatch(s.ctx, s.pool, s.host, s.did, seq, labels)
+						}
+						return ProcessRelayLabelBatch(s.ctx, s.pool, s.relay, s.did, seq, cursor, labels)
+					}
+					readCursor := func() (*int64, error) {
+						if path == "direct" {
+							return ReadDirectCursor(s.ctx, s.pool, s.did, s.host)
+						}
+						return ReadRelayCursor(s.ctx, s.pool, s.relay)
+					}
+					if state != "absent" {
+						requireOK(t, apply(20, 100, []*comatproto.LabelDefs_Label{s.label(false)}))
+					}
+					beforeCursor, err := readCursor()
+					requireOK(t, err)
+
+					var bad *comatproto.LabelDefs_Label
+					switch invalid {
+					case "empty-source":
+						bad = s.label(false)
+						bad.Src = ""
+					case "foreign-positive", "foreign-negation":
+						bad = foreign.label(invalid == "foreign-negation")
+						if invalid == "foreign-positive" {
+							bad.Val = "injected"
+						}
+					}
+					seq := int64(21)
+					if state == "equal" {
+						seq = 20
+					} else if state == "stale" {
+						seq = 19
+					}
+					if err := apply(seq, 101, []*comatproto.LabelDefs_Label{s.label(true), bad}); err == nil {
+						t.Fatal("invalid label batch accepted")
+					}
+
+					wantCount, wantProgress := 1, int64(20)
+					if state == "absent" {
+						wantCount, wantProgress = 0, -1
+					}
+					for _, subject := range []struct {
+						did   string
+						count int
+					}{{s.did, wantCount}, {foreign.did, 1}, {"", 0}} {
+						var count int
+						requireOK(t, s.pool.QueryRow(s.ctx, "SELECT count(*) FROM labels WHERE src = $1", subject.did).Scan(&count))
+						if count != subject.count {
+							t.Errorf("label count for %q = %d, want %d", subject.did, count, subject.count)
+						}
+					}
+					progress, err := ReadProgress(s.ctx, s.pool, s.did)
+					requireOK(t, err)
+					if progress != wantProgress {
+						t.Errorf("progress = %d, want %d", progress, wantProgress)
+					}
+					var progressRows int
+					requireOK(t, s.pool.QueryRow(s.ctx, "SELECT count(*) FROM labeler_progress WHERE did = $1", s.did).Scan(&progressRows))
+					if state == "absent" && progressRows != 0 {
+						t.Error("invalid batch created progress row")
+					}
+					afterCursor, err := readCursor()
+					requireOK(t, err)
+					if (beforeCursor == nil) != (afterCursor == nil) || (beforeCursor != nil && afterCursor != nil && *beforeCursor != *afterCursor) {
+						t.Errorf("invalid batch changed cursor: before %v, after %v", beforeCursor, afterCursor)
+					}
+				})
+			}
+		}
 	}
 }
 

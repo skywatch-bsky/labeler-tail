@@ -38,6 +38,15 @@ func UpdateRelayCursor(ctx context.Context, pool *pgxpool.Pool, relayHost string
 // ProcessRelayLabelBatch commits fresh label effects, upstream progress, and the
 // relay cursor together. Stale batches still advance the relay cursor.
 func ProcessRelayLabelBatch(ctx context.Context, pool *pgxpool.Pool, relayHost, labelerDID string, upstreamSeq, relaySeq int64, labels []*comatproto.LabelDefs_Label) error {
+	for i, label := range labels {
+		if label == nil {
+			return fmt.Errorf("validating relay label %d: nil label", i)
+		}
+		if label.Src != labelerDID {
+			return fmt.Errorf("validating relay label %d: source %q does not match labeler DID %q", i, label.Src, labelerDID)
+		}
+	}
+
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("beginning relay transaction: %w", err)
@@ -50,9 +59,6 @@ func ProcessRelayLabelBatch(ctx context.Context, pool *pgxpool.Pool, relayHost, 
 	}
 	if upstreamSeq > progress {
 		for _, label := range labels {
-			if label == nil {
-				return fmt.Errorf("applying relay label: nil label")
-			}
 			if label.Neg != nil && *label.Neg {
 				if err := deleteLabel(ctx, tx, label); err != nil {
 					return fmt.Errorf("deleting relay label: %w", err)

@@ -10,8 +10,8 @@ import (
 
 type LabelStore struct{ Pool *pgxpool.Pool }
 
-func (s *LabelStore) ReadCursor(ctx context.Context, host string) (*int64, error) {
-	return ReadCursor(ctx, s.Pool, host)
+func (s *LabelStore) ReadDirectCursor(ctx context.Context, did, endpoint string) (*int64, error) {
+	return ReadDirectCursor(ctx, s.Pool, did, endpoint)
 }
 
 func (s *LabelStore) ProcessLabelBatch(ctx context.Context, host, did string, seq int64, labels []*comatproto.LabelDefs_Label) error {
@@ -42,6 +42,6 @@ func (s *BackfillStore) MarkBackfillComplete(ctx context.Context, did, endpoint 
 	return MarkBackfillComplete(ctx, s.Pool, did, endpoint)
 }
 
-func (s *BackfillStore) ReadCursor(ctx context.Context, endpoint string) (*int64, error) {
-	return ReadCursor(ctx, s.Pool, endpoint)
+func (s *BackfillStore) ReadDirectCursor(ctx context.Context, did, endpoint string) (*int64, error) {
+	return ReadDirectCursor(ctx, s.Pool, did, endpoint)
 }

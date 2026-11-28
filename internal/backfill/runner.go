@@ -18,7 +18,7 @@ import (
 type Store interface {
 	GetBackfillStatus(ctx context.Context, did string) (*storage.BackfillStatus, error)
 	MarkBackfillComplete(ctx context.Context, did, endpoint string) error
-	ReadCursor(ctx context.Context, endpoint string) (*int64, error)
+	ReadDirectCursor(ctx context.Context, did, endpoint string) (*int64, error)
 }
 
 type Session interface {
@@ -84,18 +84,17 @@ func drainLabeler(ctx context.Context, cfg Config, store Store, labeler relay.Re
 	if status != nil && status.Complete {
 		return nil
 	}
-	cursor, err := store.ReadCursor(ctx, labeler.Endpoint)
-	if err != nil {
-		return fmt.Errorf("failed to read backfill cursor: %w", err)
-	}
-	if labeler.LastUpstreamSeq != nil && cursor != nil && *cursor >= *labeler.LastUpstreamSeq {
-		return store.MarkBackfillComplete(ctx, labeler.DID, labeler.Endpoint)
-	}
-
 	retry := backoff.New(retryCfg, sleep)
 	for attempt := 1; attempt <= MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		cursor, cursorErr := store.ReadDirectCursor(ctx, labeler.DID, labeler.Endpoint)
+		if cursorErr != nil {
+			return fmt.Errorf("failed to read backfill cursor: %w", cursorErr)
+		}
+		if labeler.LastUpstreamSeq != nil && cursor != nil && *cursor >= *labeler.LastUpstreamSeq {
+			return store.MarkBackfillComplete(ctx, labeler.DID, labeler.Endpoint)
 		}
 		err = drainAttempt(ctx, cfg, labeler, newSession)
 		if ctx.Err() != nil {
