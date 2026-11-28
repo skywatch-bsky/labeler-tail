@@ -246,6 +246,115 @@ func TestReconnectResumesFromSavedCursor(t *testing.T) {
 		t.Fatalf("calls=%+v", calls)
 	}
 }
+func TestSilentPeerReconnectsFromSavedCursor(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &memorySink{}
+	queries := make(chan string, 4)
+	pings := make(chan struct{}, 1)
+	frame := relayFrame(t, "#labels", &Labels{Seq: 42, Src: "a", UpstreamSeq: 7})
+	var attempts sync.Mutex
+	count := 0
+	host, dialer := relayServer(t, func(c *websocket.Conn, r *http.Request) {
+		attempts.Lock()
+		count++
+		first := count == 1
+		attempts.Unlock()
+		queries <- r.URL.RawQuery
+		if first {
+			if err := c.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+				return
+			}
+			// Read the probes but deliberately never answer them, leaving the
+			// websocket open until the client's liveness deadline closes it.
+			c.SetPingHandler(func(string) error {
+				select {
+				case pings <- struct{}{}:
+				default:
+				}
+				return nil
+			})
+		}
+		c.ReadMessage()
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, Retry: instantRetry(),
+		PingInterval: 20 * time.Millisecond, PongTimeout: 200 * time.Millisecond, WriteTimeout: 100 * time.Millisecond}
+	done := runRelay(t, s, ctx)
+	defer func() { cancel(); awaitRelay(t, done) }()
+	for _, want := range []string{"cursor=0", "cursor=42"} {
+		select {
+		case got := <-queries:
+			if got != want {
+				t.Fatalf("query=%q want=%q", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("silent peer did not reconnect")
+		}
+	}
+	select {
+	case <-pings:
+	default:
+		t.Fatal("client did not actively ping the silent peer")
+	}
+	if calls := sink.snapshot(); len(calls) != 1 || calls[0].seq != 42 {
+		t.Fatalf("calls=%+v", calls)
+	}
+}
+
+func TestQuietPeerWithPongsStaysConnected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	connections := make(chan struct{}, 8)
+	pings := make(chan time.Time, 128)
+	host, dialer := relayServer(t, func(c *websocket.Conn, r *http.Request) {
+		connections <- struct{}{}
+		c.SetPingHandler(func(payload string) error {
+			if err := c.WriteControl(websocket.PongMessage, []byte(payload), time.Now().Add(time.Second)); err != nil {
+				return err
+			}
+			select {
+			case pings <- time.Now():
+			default:
+			}
+			return nil
+		})
+		// No application frames: only pongs can keep this connection alive.
+		c.ReadMessage()
+	})
+	const pongTimeout = 200 * time.Millisecond
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: &memorySink{}, Retry: instantRetry(),
+		PingInterval: 20 * time.Millisecond, PongTimeout: pongTimeout, WriteTimeout: 100 * time.Millisecond}
+	done := runRelay(t, s, ctx)
+	defer func() { cancel(); awaitRelay(t, done) }()
+	select {
+	case <-connections:
+	case <-time.After(3 * time.Second):
+		t.Fatal("not connected")
+	}
+	var firstPing time.Time
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-connections:
+			t.Fatal("quiet pong-responsive connection reconnected")
+		case now := <-pings:
+			if firstPing.IsZero() {
+				firstPing = now
+			}
+			// Observe real probes over multiple read-deadline windows.
+			if now.Sub(firstPing) >= 3*pongTimeout {
+				if got := testutil.ToFloat64(metrics.Reconnects.WithLabelValues(host)); got != 0 {
+					t.Fatalf("reconnects=%v", got)
+				}
+				return
+			}
+		case <-deadline.C:
+			t.Fatal("did not observe sustained ping/pong traffic")
+		}
+	}
+}
+
 func TestCtxCancelReturnsPromptly(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

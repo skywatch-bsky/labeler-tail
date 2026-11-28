@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
@@ -157,6 +158,92 @@ func TestRoundTripAllTypes(t *testing.T) {
 		}
 	}
 }
+func TestRequiredFields(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields []string
+		values [][]byte
+		fresh  func() cborValue
+		want   cborValue
+	}{
+		{
+			name: "labels", fields: []string{"seq", "src", "upstreamSeq", "labels"},
+			values: [][]byte{{0x00}, {0x60}, {0x00}, {0x80}},
+			fresh: func() cborValue {
+				return &Labels{Seq: 99, Src: "old", UpstreamSeq: 99, Labels: expectedLabels().Labels}
+			},
+			want: &Labels{Labels: []*comatproto.LabelDefs_Label{}},
+		},
+		{
+			name: "service", fields: []string{"seq", "src", "op"},
+			values: [][]byte{{0x00}, {0x60}, {0x60}},
+			fresh:  func() cborValue { return &Service{Seq: 99, Src: "old", Op: "old", Collection: "old"} },
+			want:   &Service{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encode := func(omit int, replace int, value []byte) []byte {
+				count := len(tc.fields)
+				if omit >= 0 {
+					count--
+				}
+				data := []byte{0xa0 + byte(count)}
+				for i, field := range tc.fields {
+					if i == omit {
+						continue
+					}
+					data = append(data, 0x60+byte(len(field)))
+					data = append(data, field...)
+					if i == replace {
+						data = append(data, value...)
+					} else {
+						data = append(data, tc.values[i]...)
+					}
+				}
+				return data
+			}
+			t.Run("explicit zero and empty values", func(t *testing.T) {
+				got := tc.fresh()
+				r := bytes.NewReader(append(encode(-1, -1, nil), 0x01))
+				if err := got.UnmarshalCBOR(r); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, tc.want) || r.Len() != 1 {
+					t.Fatalf("got %+v, want %+v; unread %d", got, tc.want, r.Len())
+				}
+			})
+			for i, field := range tc.fields {
+				t.Run("missing "+field, func(t *testing.T) {
+					err := tc.fresh().UnmarshalCBOR(bytes.NewReader(encode(i, -1, nil)))
+					if err == nil || !strings.Contains(err.Error(), "missing required field "+field) {
+						t.Fatalf("got %v, want missing field %s", err, field)
+					}
+				})
+				for _, malformed := range []struct {
+					name  string
+					value []byte
+				}{
+					{"null", []byte{0xf6}},
+					{"wrong type", []byte{0xf5}},
+					{"truncated", nil},
+				} {
+					t.Run(field+" "+malformed.name, func(t *testing.T) {
+						err := tc.fresh().UnmarshalCBOR(bytes.NewReader(encode(-1, i, malformed.value)))
+						if err == nil || strings.Contains(err.Error(), "missing required field") {
+							t.Fatalf("got %v, want malformed value error", err)
+						}
+					})
+				}
+			}
+			t.Run("empty map", func(t *testing.T) {
+				if err := tc.fresh().UnmarshalCBOR(bytes.NewReader([]byte{0xa0})); err == nil {
+					t.Fatal("accepted empty map")
+				}
+			})
+		})
+	}
+}
+
 func TestMalformedInputFails(t *testing.T) {
 	for _, fresh := range []func() cborValue{func() cborValue { return new(Labels) }, func() cborValue { return new(Service) }, func() cborValue { return new(Info) }} {
 		for _, data := range [][]byte{nil, {0xa1}, {0x01}, {0xa1, 0x01, 0x01}} {

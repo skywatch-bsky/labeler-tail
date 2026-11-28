@@ -154,16 +154,21 @@ func (t *Labels) MarshalCBOR(w io.Writer) error {
 
 func (t *Labels) UnmarshalCBOR(r io.Reader) error {
 	*t = Labels{}
-	return readMap(r, func(cr *cbg.CborReader, key string) (bool, error) {
+	var seen [4]bool
+	err := readMap(r, func(cr *cbg.CborReader, key string) (bool, error) {
 		var err error
 		switch key {
 		case "seq":
+			seen[0] = true
 			t.Seq, err = readInt(cr)
 		case "src":
+			seen[1] = true
 			t.Src, err = cbg.ReadString(cr)
 		case "upstreamSeq":
+			seen[2] = true
 			t.UpstreamSeq, err = readInt(cr)
 		case "labels":
+			seen[3] = true
 			var major byte
 			var count uint64
 			major, count, err = cr.ReadHeader()
@@ -185,6 +190,15 @@ func (t *Labels) UnmarshalCBOR(r io.Reader) error {
 		}
 		return true, err
 	})
+	if err != nil {
+		return err
+	}
+	for i, field := range [...]string{"seq", "src", "upstreamSeq", "labels"} {
+		if !seen[i] {
+			return fmt.Errorf("missing required field %s", field)
+		}
+	}
+	return nil
 }
 
 func (t *Service) MarshalCBOR(w io.Writer) error {
@@ -225,14 +239,18 @@ func (t *Service) MarshalCBOR(w io.Writer) error {
 
 func (t *Service) UnmarshalCBOR(r io.Reader) error {
 	*t = Service{}
-	return readMap(r, func(cr *cbg.CborReader, key string) (bool, error) {
+	var seen [3]bool
+	err := readMap(r, func(cr *cbg.CborReader, key string) (bool, error) {
 		var err error
 		switch key {
 		case "seq":
+			seen[0] = true
 			t.Seq, err = readInt(cr)
 		case "src":
+			seen[1] = true
 			t.Src, err = cbg.ReadString(cr)
 		case "op":
+			seen[2] = true
 			t.Op, err = cbg.ReadString(cr)
 		case "collection":
 			t.Collection, err = cbg.ReadString(cr)
@@ -241,6 +259,15 @@ func (t *Service) UnmarshalCBOR(r io.Reader) error {
 		}
 		return true, err
 	})
+	if err != nil {
+		return err
+	}
+	for i, field := range [...]string{"seq", "src", "op"} {
+		if !seen[i] {
+			return fmt.Errorf("missing required field %s", field)
+		}
+	}
+	return nil
 }
 
 func (t *Info) MarshalCBOR(w io.Writer) error {

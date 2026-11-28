@@ -31,6 +31,12 @@ type Stream struct {
 	Retry        *backoff.Retry
 	Dialer       *websocket.Dialer
 	HealthyAfter time.Duration
+	// Nonpositive liveness timings use defaults: 60s for pongs, one third of
+	// that for pings, and 10s for control writes. PingInterval must be shorter
+	// than PongTimeout so a quiet but responsive relay stays connected.
+	PingInterval time.Duration
+	PongTimeout  time.Duration
+	WriteTimeout time.Duration
 	onSessionEnd func()
 }
 
@@ -87,6 +93,21 @@ func (s *Stream) Run(ctx context.Context) error {
 }
 
 func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, error) {
+	pongTimeout := s.PongTimeout
+	if pongTimeout <= 0 {
+		pongTimeout = 60 * time.Second
+	}
+	pingInterval := s.PingInterval
+	if pingInterval <= 0 {
+		pingInterval = pongTimeout / 3
+	}
+	if pingInterval <= 0 || pingInterval >= pongTimeout {
+		return 0, errors.New("relay ping interval must be positive and shorter than pong timeout")
+	}
+	writeTimeout := s.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = 10 * time.Second
+	}
 	u := url.URL{Scheme: "wss", Host: s.RelayHost, Path: "/xrpc/community.labeler.sync.subscribeLabelers"}
 	if cursor != nil {
 		q := u.Query()
@@ -105,9 +126,39 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, err
 		return 0, fmt.Errorf("dialing relay: %w", err)
 	}
 	started := time.Now()
+	if err := conn.SetReadDeadline(time.Now().Add(pongTimeout)); err != nil {
+		conn.Close()
+		return 0, fmt.Errorf("setting relay read deadline: %w", err)
+	}
+	// Gorilla runs the pong handler on the reader goroutine. Only pongs, not
+	// application frames, prove that the peer is responding to our probes.
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongTimeout))
+	})
 	metrics.Connected.WithLabelValues(s.RelayHost).Set(1)
 	sessionDone := make(chan struct{})
 	watcherDone := make(chan struct{})
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sessionDone:
+				return
+			case <-ticker.C:
+				// WriteControl is safe alongside reads and bounds a blocked write.
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+					log.Printf("[%s] pinging relay: %v", s.RelayHost, err)
+					conn.Close()
+					return
+				}
+			}
+		}
+	}()
 	go func() {
 		defer close(watcherDone)
 		select {
@@ -120,6 +171,7 @@ func (s *Stream) session(ctx context.Context, cursor *int64) (time.Duration, err
 		conn.Close()
 		close(sessionDone)
 		<-watcherDone
+		<-pingDone
 		metrics.Connected.WithLabelValues(s.RelayHost).Set(0)
 		if s.onSessionEnd != nil {
 			s.onSessionEnd()
