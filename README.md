@@ -163,6 +163,10 @@ A known registry target requires a saved cursor or processed batch that reaches 
 
 Relay failures reconnect indefinitely from the saved relay cursor. With no saved relay cursor, the consumer requests `cursor=0`. Retry delays reset only after a session lasts at least 60 seconds and shows liveness. Liveness requires a pong response or a successfully decoded frame. A successful handshake or a silent open connection does not reset retry delays.
 
+The relay reader feeds a bounded in-memory queue with a default capacity of 256 frames. One worker processes frames in relay order and persists their changes. This separation lets the reader handle pong responses while storage is briefly slow and queue space remains available.
+
+When the queue is full, the reader waits up to the enqueue timeout for space. The default enqueue timeout is 60 seconds, matching the default pong timeout. If this wait expires, the session fails with an overload error and reconnects from the saved cursor. The enqueue timeout, not the socket read deadline, enforces this overload limit. Queued frames that never reach persistence do not advance the cursor. Reconnect requests replay from the saved position, subject to retained history and the completeness limit below.
+
 A `FutureCursor` error makes the next attempt omit the cursor and start at the live head. This can omit historical events. Relay replay covers retained history only, currently 14 days. Service declaration events update the relay cursor but do not store declarations.
 
 ### Historical completeness limit

@@ -525,6 +525,48 @@ func TestSinkFailureReconnectsFromPreviousCursor(t *testing.T) {
 	}
 }
 
+type blockingSink struct {
+	*memorySink
+	gate    chan struct{}
+	entered chan struct{}
+	exited  chan struct{}
+	once    sync.Once
+	failSeq int64
+}
+
+func newBlockingSink() *blockingSink {
+	return &blockingSink{memorySink: &memorySink{recorded: make(chan struct{}, 64)}, gate: make(chan struct{}), entered: make(chan struct{}), exited: make(chan struct{})}
+}
+
+func (s *blockingSink) ProcessRelayLabelBatch(ctx context.Context, host, did string, upstream, seq int64, labels []*comatproto.LabelDefs_Label) error {
+	blocked := false
+	s.once.Do(func() { close(s.entered); blocked = true })
+	if blocked {
+		defer close(s.exited)
+		select {
+		case <-s.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if seq == s.failSeq {
+		return errors.New("sink failed")
+	}
+	return s.memorySink.ProcessRelayLabelBatch(ctx, host, did, upstream, seq, labels)
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("signal did not arrive")
+	}
+}
+
 func TestSilentPeerDoesNotResetBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -575,6 +617,299 @@ func TestPongOnlySessionResetsBackoff(t *testing.T) {
 	awaitRelay(t, runRelay(t, s, ctx))
 	if want := []time.Duration{time.Millisecond, 2 * time.Millisecond, time.Millisecond}; !reflect.DeepEqual(waits, want) {
 		t.Fatalf("waits=%v want=%v", waits, want)
+	}
+}
+
+func TestSlowSinkBeyondPongTimeoutStaysConnected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := newBlockingSink()
+	pings := make(chan time.Time, 128)
+	frames := [][]byte{}
+	for seq := int64(1); seq <= 3; seq++ {
+		frames = append(frames, relayFrame(t, "#labels", &Labels{Seq: seq, Src: "a"}))
+	}
+	host, dialer := relayServer(t, func(c *websocket.Conn, _ *http.Request) {
+		c.SetPingHandler(func(payload string) error {
+			err := c.WriteControl(websocket.PongMessage, []byte(payload), time.Now().Add(time.Second))
+			select {
+			case pings <- time.Now():
+			default:
+			}
+			return err
+		})
+		for _, f := range frames {
+			if c.WriteMessage(websocket.BinaryMessage, f) != nil {
+				return
+			}
+		}
+		c.ReadMessage()
+	})
+	const timeout = 150 * time.Millisecond
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, Retry: instantRetry(), QueueDepth: 8, PongTimeout: timeout, PingInterval: 15 * time.Millisecond, EnqueueTimeout: 3 * time.Second}
+	before := testutil.ToFloat64(metrics.Reconnects.WithLabelValues(host))
+	done := runRelay(t, s, ctx)
+	defer func() { cancel(); awaitRelay(t, done) }()
+	awaitSignal(t, sink.entered)
+	started := time.Now()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for time.Since(started) < 3*timeout {
+		select {
+		case <-pings:
+			if got := testutil.ToFloat64(metrics.Connected.WithLabelValues(host)); got != 1 {
+				t.Fatalf("connected=%v", got)
+			}
+			if got := testutil.ToFloat64(metrics.Reconnects.WithLabelValues(host)); got != before {
+				t.Fatalf("reconnects=%v before=%v", got, before)
+			}
+		case <-deadline.C:
+			t.Fatal("pongs stopped during blocked persistence")
+		}
+	}
+	close(sink.gate)
+	for range frames {
+		awaitSignal(t, sink.recorded)
+	}
+	if calls := sink.snapshot(); len(calls) != 3 {
+		t.Fatalf("calls=%v", calls)
+	}
+}
+
+func TestQueuePreservesFrameOrder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := &memorySink{recorded: make(chan struct{}, 8)}
+	frames := [][]byte{
+		relayFrame(t, "#labels", &Labels{Seq: 1, Src: "a"}),
+		relayFrame(t, "#service", &Service{Seq: 2, Src: "a", Op: "update"}),
+		relayFrame(t, "#info", &Info{Name: "ready"}),
+		relayFrame(t, "#labels", &Labels{Seq: 3, Src: "other"}),
+		relayFrame(t, "#labels", &Labels{Seq: 4, Src: "a"}),
+	}
+	host, dialer := relayServer(t, func(c *websocket.Conn, _ *http.Request) {
+		for _, f := range frames {
+			if c.WriteMessage(websocket.BinaryMessage, f) != nil {
+				return
+			}
+		}
+		c.ReadMessage()
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}}
+	done := runRelay(t, s, ctx)
+	defer func() { cancel(); awaitRelay(t, done) }()
+	for range 4 {
+		awaitSignal(t, sink.recorded)
+	}
+	var seqs []int64
+	for _, call := range sink.snapshot() {
+		seqs = append(seqs, call.seq)
+	}
+	if !reflect.DeepEqual(seqs, []int64{1, 2, 3, 4}) {
+		t.Fatalf("seqs=%v", seqs)
+	}
+}
+
+func TestEnqueueTimeoutReturnsOverloadError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := newBlockingSink()
+	frame := relayFrame(t, "#labels", &Labels{Seq: 1, Src: "a"})
+	host, dialer := relayServer(t, func(c *websocket.Conn, _ *http.Request) {
+		for range 4 {
+			if c.WriteMessage(websocket.BinaryMessage, frame) != nil {
+				return
+			}
+		}
+		c.ReadMessage()
+	})
+	const timeout = 100 * time.Millisecond
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, QueueDepth: 1, EnqueueTimeout: timeout, PongTimeout: 3 * time.Second}
+	done := make(chan error, 1)
+	started := time.Now()
+	go func() { _, _, err := s.session(ctx, nil); done <- err }()
+	if err := awaitRelay(t, done); !errors.Is(err, errQueueOverload) {
+		t.Fatalf("err=%v", err)
+	}
+	if elapsed := time.Since(started); elapsed < timeout {
+		t.Fatalf("overload too early: %v", elapsed)
+	}
+	awaitSignal(t, sink.exited)
+	if len(sink.snapshot()) != 0 {
+		t.Fatal("canceled sink advanced cursor")
+	}
+}
+
+func TestSustainedSlowSinkEventuallyReconnects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := newBlockingSink()
+	saved := int64(8)
+	sink.cursor = &saved
+	queries := make(chan string, 8)
+	frame := relayFrame(t, "#labels", &Labels{Seq: 9, Src: "a"})
+	host, dialer := relayServer(t, func(c *websocket.Conn, r *http.Request) {
+		queries <- r.URL.RawQuery
+		for range 16 {
+			if c.WriteMessage(websocket.BinaryMessage, frame) != nil {
+				return
+			}
+		}
+		c.ReadMessage()
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, QueueDepth: 1, EnqueueTimeout: 50 * time.Millisecond, PongTimeout: 3 * time.Second, Retry: instantRetry()}
+	// Keep every attempt blocked until the reconnect has been inspected.
+	sink.once.Do(func() { close(sink.entered) })
+	wrapped := &everyCallBlockingSink{blockingSink: sink}
+	s.Sink = wrapped
+	before := testutil.ToFloat64(metrics.Reconnects.WithLabelValues(host))
+	done := runRelay(t, s, ctx)
+	defer func() { cancel(); awaitRelay(t, done) }()
+	for range 2 {
+		select {
+		case q := <-queries:
+			if q != "cursor=8" {
+				t.Fatalf("query=%q", q)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no reconnect")
+		}
+	}
+	if got := testutil.ToFloat64(metrics.Reconnects.WithLabelValues(host)); got <= before {
+		t.Fatalf("reconnects=%v", got)
+	}
+	if len(sink.snapshot()) != 0 {
+		t.Fatal("blocked writes advanced cursor")
+	}
+	close(sink.gate)
+	cancel()
+}
+
+type everyCallBlockingSink struct{ *blockingSink }
+
+func (s *everyCallBlockingSink) ProcessRelayLabelBatch(ctx context.Context, host, did string, upstream, seq int64, labels []*comatproto.LabelDefs_Label) error {
+	select {
+	case <-s.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.memorySink.ProcessRelayLabelBatch(ctx, host, did, upstream, seq, labels)
+}
+
+func TestShutdownDuringSlowSinkPrompts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := newBlockingSink()
+	frame := relayFrame(t, "#labels", &Labels{Seq: 1, Src: "a"})
+	host, dialer := relayServer(t, func(c *websocket.Conn, _ *http.Request) {
+		c.WriteMessage(websocket.BinaryMessage, frame)
+		c.ReadMessage()
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}}
+	done := runRelay(t, s, ctx)
+	awaitSignal(t, sink.entered)
+	cancel()
+	if err := awaitRelay(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
+	}
+	awaitSignal(t, sink.exited)
+	if len(sink.snapshot()) != 0 {
+		t.Fatal("canceled sink wrote a batch")
+	}
+}
+
+func TestQueuedFramesDroppedOnSinkErrorDoNotAdvanceCursor(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := newBlockingSink()
+	sink.failSeq = 2
+	frames := [][]byte{}
+	for seq := int64(1); seq <= 4; seq++ {
+		frames = append(frames, relayFrame(t, "#labels", &Labels{Seq: seq, Src: "a"}))
+	}
+	queries := make(chan string, 8)
+	sent := make(chan struct{}, 1)
+	host, dialer := relayServer(t, func(c *websocket.Conn, r *http.Request) {
+		queries <- r.URL.RawQuery
+		if r.URL.Query().Get("cursor") == "0" {
+			for _, frame := range frames {
+				if c.WriteMessage(websocket.BinaryMessage, frame) != nil {
+					return
+				}
+			}
+			sent <- struct{}{}
+		}
+		c.ReadMessage()
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, QueueDepth: 8, Retry: instantRetry()}
+	done := runRelay(t, s, ctx)
+	defer func() { cancel(); awaitRelay(t, done) }()
+	awaitSignal(t, sink.entered)
+	awaitSignal(t, sent)
+	close(sink.gate)
+	for _, want := range []string{"cursor=0", "cursor=1"} {
+		select {
+		case got := <-queries:
+			if got != want {
+				t.Fatalf("query=%q want=%q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no reconnect")
+		}
+	}
+	if calls := sink.snapshot(); len(calls) != 1 || calls[0].seq != 1 {
+		t.Fatalf("calls=%v", calls)
+	}
+	cursor, _ := sink.ReadRelayCursor(ctx, host)
+	if cursor == nil || *cursor != 1 {
+		t.Fatalf("cursor=%v", cursor)
+	}
+}
+
+func TestQueuedErrorFrameSurvivesImmediateClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := newBlockingSink()
+	label := relayFrame(t, "#labels", &Labels{Seq: 12, Src: "a"})
+	protocol := relayFrame(t, "error", &events.ErrorFrame{Error: "FutureCursor", Message: "ahead"})
+	queries := make(chan string, 8)
+	closed := make(chan struct{})
+	host, dialer := relayServer(t, func(c *websocket.Conn, r *http.Request) {
+		queries <- r.URL.RawQuery
+		if r.URL.RawQuery == "" {
+			c.ReadMessage()
+			return
+		}
+		c.WriteMessage(websocket.BinaryMessage, label)
+		select {
+		case <-sink.entered:
+		case <-ctx.Done():
+			return
+		}
+		c.WriteMessage(websocket.BinaryMessage, protocol)
+		c.Close()
+		close(closed)
+	})
+	s := &Stream{RelayHost: host, Dialer: dialer, Sink: sink, DIDs: map[string]struct{}{"a": {}}, QueueDepth: 8, Retry: instantRetry()}
+	done := runRelay(t, s, ctx)
+	defer func() { cancel(); awaitRelay(t, done) }()
+	awaitSignal(t, closed)
+	close(sink.gate)
+	for _, want := range []string{"cursor=0", ""} {
+		select {
+		case got := <-queries:
+			if got != want {
+				t.Fatalf("query=%q want=%q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no reconnect")
+		}
+	}
+	if calls := sink.snapshot(); len(calls) != 1 || calls[0].seq != 12 {
+		t.Fatalf("calls=%v", calls)
 	}
 }
 
