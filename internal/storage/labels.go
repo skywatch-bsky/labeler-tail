@@ -1,3 +1,4 @@
+// pattern: Mixed (needs refactoring)
 package storage
 
 import (
@@ -12,6 +13,7 @@ import (
 	"github.com/skywatch-bsky/label-consumer/internal/metrics"
 )
 
+// ProcessLabelBatch commits label changes and the cursor in one transaction, so a saved cursor never skips uncommitted labels.
 func ProcessLabelBatch(ctx context.Context, pool *pgxpool.Pool, labelerHost string, seq int64, labels []*comatproto.LabelDefs_Label) error {
 	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {

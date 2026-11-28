@@ -1,96 +1,63 @@
 # ozone-tail
 
-Tails AT Protocol `subscribeLabels` WebSocket firehoses and persists labels to Postgres. Designed as a sidecar for [Osprey](https://github.com/skywatch-bsky/skywatch-osprey), replacing direct Ozone API reads with local database lookups.
+For operators who need current AT Protocol moderation labels, ozone-tail subscribes to labelers and stores their labels in PostgreSQL. It saves each labeler’s position, called a cursor, in the same transaction as its label changes.
 
-## How it works
+## Install and run
 
-Each configured labeler gets its own goroutine that:
+Use Docker with Linux container support and Docker Compose. Compose builds the consumer and starts PostgreSQL 16. You do not need Go, a separate database, or a labeler account. The first build needs internet access. The consumer needs network access to the configured labeler.
 
-1. Connects to `wss://{host}/xrpc/com.atproto.label.subscribeLabels`
-2. Decodes CBOR-encoded label events
-3. Upserts/deletes labels in the `labels` table (composite PK: `src, uri, val`)
-4. Persists cursor position for resume after restart
+Use the supplied settings only on a trusted development machine. Compose includes development database credentials and publishes the database and metrics ports on the host. Ports `5432` and `9090` must be available.
 
-On disconnect, the process exits and relies on container restart policy to reconnect.
+1. Get a copy of the project source.
+2. Open your terminal application in the folder that contains `docker-compose.yaml`.
+3. Start the consumer and database:
 
-## Configuration
+   ```sh
+   docker compose up --build
+   ```
 
-All configuration is via environment variables.
+   Compose waits for PostgreSQL before it starts the consumer. The consumer creates its tables and subscribes to `ozone.skywatch.blue`.
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `LABEL_CONSUMER_LABELERS` | yes | JSON array of labeler hostnames, e.g. `'["ozone.skywatch.blue","labeler.hailey.at"]'` |
-| `LABEL_CONSUMER_POSTGRES_DSN` | yes | Postgres connection string, e.g. `postgres://user:pass@localhost:5432/osprey` |
-| `LABEL_CONSUMER_INITIAL_CURSOR` | no | Sequence number to start from on first run (omit to start from live) |
+4. Open <http://localhost:9090/metrics> in your browser.
+5. Find `label_consumer_connected` on the page. A value of `1` for the labeler means the subscription is connected.
+6. To stop both services, press `Ctrl+C` in the terminal. Docker keeps the database in the `pgdata` volume for the next run.
 
-## Database schema
+## Developer setup
 
-Created automatically on startup via `CREATE TABLE IF NOT EXISTS`:
+1. Get the project source and open a terminal in the folder that contains `go.mod`.
+2. Use Go 1.25.0 or later to download the module dependencies:
 
-```sql
--- Labels from subscribeLabels firehose
-CREATE TABLE labels (
-    src  TEXT NOT NULL,          -- labeler DID
-    uri  TEXT NOT NULL,          -- subject AT URI or DID
-    val  TEXT NOT NULL,          -- label value
-    cid  TEXT,                   -- content CID (nullable)
-    cts  TIMESTAMPTZ,            -- label creation timestamp
-    exp  TIMESTAMPTZ,            -- expiration (null = permanent)
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (src, uri, val)
-);
+   ```sh
+   go mod download
+   ```
 
--- Cursor tracking per labeler
-CREATE TABLE label_consumer_cursors (
-    labeler_host TEXT PRIMARY KEY,
-    cursor       BIGINT NOT NULL,
-    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
+3. Check the source without starting the consumer:
 
-## Running
+   ```sh
+   go build ./...
+   go test ./...
+   go vet ./...
+   ```
 
-### Locally
+   These commands compile the packages, run package tests, and check for common Go errors. The project currently has no test files.
 
-```bash
-export LABEL_CONSUMER_LABELERS='["ozone.skywatch.blue"]'
-export LABEL_CONSUMER_POSTGRES_DSN='postgres://localhost:5432/osprey'
-go run .
-```
+4. For a local run, select a reachable development database in PostgreSQL. The consumer needs permission to create tables and indexes and to read and change rows. It does not create the database or migrate existing table definitions.
+5. Set the following environment variables for the consumer process. Supply the connection string through your secret manager. Keep credentials out of source control.
 
-### Docker
+   | Variable | Value |
+   | --- | --- |
+   | `LABEL_CONSUMER_LABELERS` | Required. JSON array of one or more host names, such as `["ozone.skywatch.blue"]`. Do not include a URL scheme or path. |
+   | `LABEL_CONSUMER_POSTGRES_DSN` | Required. PostgreSQL connection string for the development database. |
+   | `LABEL_CONSUMER_INITIAL_CURSOR` | Optional. Signed 64-bit sequence number for a labeler without a saved cursor. |
 
-```bash
-docker build -t label-consumer .
-docker run \
-  -e LABEL_CONSUMER_LABELERS='["ozone.skywatch.blue"]' \
-  -e LABEL_CONSUMER_POSTGRES_DSN='postgres://user:pass@host:5432/osprey' \
-  label-consumer
-```
+6. With port `9090` available, start the consumer:
 
-### docker-compose (with Osprey)
+   ```sh
+   go run .
+   ```
 
-See `docker-osprey-compose.yaml` (coming soon). The service is configured with `restart: unless-stopped`.
+   The consumer logs each connection and serves metrics at the address above. It updates `labels` and `label_consumer_cursors` as batches arrive.
 
-## Prometheus metrics
+7. To stop the local run, press `Ctrl+C`.
 
-Exposed on `:9090/metrics`.
-
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `label_consumer_labels_processed_total` | counter | `labeler_host`, `operation` | Labels processed (upsert/delete) |
-| `label_consumer_connected` | gauge | `labeler_host` | Connection status (1/0) |
-| `label_consumer_cursor_value` | gauge | `labeler_host` | Current cursor position |
-
-## Project structure
-
-```
-main.go                         # entrypoint, signal handling, errgroup orchestration
-internal/
-  config/config.go              # env var parsing
-  consumer/consumer.go          # WebSocket connection, CBOR decoding, message handling
-  storage/
-    postgres.go                 # connection, schema, cursor reads
-    labels.go                   # transactional label upsert/delete + cursor update
-  metrics/metrics.go            # Prometheus metric definitions
-```
+On restart, the consumer uses the saved cursor for each host before it considers the initial cursor. Without either cursor, it subscribes without requesting a starting position. A subscription error cancels the other subscriptions and the metrics server. The consumer does not reconnect by itself. Compose uses the `unless-stopped` restart policy for the consumer.

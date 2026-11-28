@@ -1,3 +1,4 @@
+// pattern: Imperative Shell
 package main
 
 import (
@@ -61,8 +62,6 @@ func main() {
 	})
 
 	for _, host := range cfg.Labelers {
-		// Go 1.22+ semantics: loop variables are per-iteration, so capturing
-		// `host` in the closure below is safe without a local copy.
 		c := &consumer.Consumer{
 			Host:          host,
 			Pool:          pool,

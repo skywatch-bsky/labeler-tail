@@ -1,3 +1,4 @@
+// pattern: Imperative Shell
 package storage
 
 import (
@@ -52,6 +53,7 @@ func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
+// ReadCursor returns nil, nil when the labeler has no saved cursor.
 func ReadCursor(ctx context.Context, pool *pgxpool.Pool, labelerHost string) (*int64, error) {
 	var cursor int64
 	err := pool.QueryRow(ctx,

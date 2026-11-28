@@ -1,3 +1,4 @@
+// pattern: Mixed (needs refactoring)
 package config
 
 import (

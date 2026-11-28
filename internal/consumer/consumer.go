@@ -1,3 +1,4 @@
+// pattern: Mixed (needs refactoring)
 package consumer
 
 import (
@@ -16,6 +17,7 @@ import (
 	"github.com/skywatch-bsky/label-consumer/internal/storage"
 )
 
+// Consumer uses InitialCursor only when no stored cursor exists. Nil starts without a cursor.
 type Consumer struct {
 	Host          string
 	Pool          *pgxpool.Pool
@@ -74,6 +76,7 @@ func (c *Consumer) dial(ctx context.Context, cursor *int64) (*websocket.Conn, er
 }
 
 func (c *Consumer) readLoop(ctx context.Context, conn *websocket.Conn) error {
+	// Closing the connection unblocks NextReader when the context is canceled.
 	go func() {
 		<-ctx.Done()
 		conn.Close()
