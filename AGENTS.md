@@ -1,6 +1,6 @@
 # labeler-tail
 
-Last verified: 2026-11-28
+Last verified: 2026-11-30
 
 ## Project
 Repository: `github.com/skywatch-bsky/labeler-tail`. The repository rename does not change the Go module path or runtime identifiers.
@@ -23,7 +23,7 @@ Go service that stores AT Protocol labels in PostgreSQL. It resolves configured 
 - `internal/config/` — YAML DID list and environment validation.
 - `internal/backoff/` — capped exponential retry delays with jitter and cancellation-aware sleep. Each worker owns its retry state.
 - `internal/consumer/` — one direct-labeler backfill session. See its `AGENTS.md`.
-- `internal/backfill/` — bounded startup drains, retries, completion status, and deferral. See its `AGENTS.md`.
+- `internal/backfill/` — startup drains, retries, completion status, and deferral. Targeted drains reset their `MaxDrain` stall window after each persisted batch. Drains without a target keep the fixed `MaxDrain` wall-clock cap. See its `AGENTS.md`.
 - `internal/relay/` — registry resolution, CBOR frames, and reconnecting live subscription. See its `AGENTS.md`.
 - `internal/storage/` — additive schema, atomic label/progress/cursor writes, and adapters. See its `AGENTS.md`.
 - `internal/metrics/` — globally registered Prometheus collectors.

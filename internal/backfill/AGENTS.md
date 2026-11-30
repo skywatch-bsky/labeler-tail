@@ -1,6 +1,6 @@
 # Startup labeler backfill
 
-Last verified: 2026-11-28
+Last verified: 2026-11-30
 
 ## Purpose
 Retrieve retained origin history before one live relay subscription starts. Bound failed drain attempts so one labeler does not block live consumption indefinitely.
@@ -16,8 +16,9 @@ Retrieve retained origin history before one live relay subscription starts. Boun
 - A durable DID+endpoint cursor takes precedence over the initial cursor. Resume failed drains instead of discarding saved progress.
 - Legacy host-only cursors cannot satisfy the target or resume a session. Without a scoped cursor, unfinished backfills replay from zero.
 - Normalize zero configuration to `MaxDrain=30m` and `IdleTimeout=60s`. Allow at most three attempts per labeler.
-- Derive the attempt deadline before session construction. Cancel its context on every exit path.
-- A known target requires a persisted crossing batch. Idle below the target fails. Without a target, idle completes the drain.
+- For a known target, reset the attempt's `MaxDrain` stall window after each persisted batch. This watchdog detects absence of persisted batches, not origin-stream idleness. Stale batches also reset the window because they advance the source cursor during replay.
+- Without a target, keep the fixed `MaxDrain` wall-clock cap. Progress does not extend this cap. Idle completes the drain only when no target exists.
+- A known target requires a persisted crossing batch. Idle below the target fails. Cancel the attempt context on every exit path.
 - Record completion after success. After exhausted attempts, warn and defer without failing the whole phase.
 - Retry deferred DIDs on process restart. Completed DIDs remain complete. Adding a DID requires a restart.
 
@@ -38,6 +39,6 @@ This applies to any recoverable upstream gap overtaken by applied progress, not 
 Warnings must distinguish retry from recovery: the drain retries on restart, but events at or below applied progress cannot recover through replay. Preserve the storage test `TestDeferredBackfillGapRemainsSkippedAfterRelayProgress`.
 
 ## Gotchas
-- A continuously active stream never reaches an idle timeout. The runner-owned deadline must still stop that attempt.
+- A continuously active stream never reaches an idle timeout. Without a target the wall-clock deadline stops it; with a target, persisted batches keep the stall watchdog alive.
 - A nil registry target does not mean sequence zero. It changes completion from a sequence boundary to an idle condition.
 - The relay registry supplies the endpoint. This package uses the relay's resolved type without owning registry or live-stream code.

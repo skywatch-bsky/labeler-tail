@@ -157,7 +157,9 @@ Registry failures retry until success or shutdown. Missing or disabled DIDs prod
 
 Backfill resumes from the saved direct cursor for the resolved DID and endpoint. Without a cursor for that pair, it requests `cursor=0`. A different DID at the same endpoint, or the same DID at a new endpoint, cannot reuse that cursor.
 
-Each labeler gets at most three drain attempts, each limited to 30 minutes. Retry waits use capped exponential delays with jitter. Database status operations have no separate attempt deadline, so the whole startup phase has no strict time limit.
+Each labeler gets at most three drain attempts. With a known registry target, each persisted batch resets a 30-minute stall timer. This includes stale batches that advance the direct cursor without changing labels. A drain can exceed 30 minutes while batches continue to persist. Without a known target, each attempt has a fixed 30-minute limit.
+
+Retry waits use capped exponential delays with jitter. Database status operations have no separate attempt deadline, so the whole startup phase has no strict time limit.
 
 A known registry target requires a saved cursor or processed batch that reaches the target. A 60-second idle period below that target fails the attempt. Without a known target, a 60-second idle period completes the drain. Exhausted attempts defer that labeler and allow live consumption to start.
 

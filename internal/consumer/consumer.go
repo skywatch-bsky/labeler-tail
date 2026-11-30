@@ -34,7 +34,9 @@ type Consumer struct {
 	TargetSeq     *int64
 	IdleTimeout   time.Duration
 	Dialer        *websocket.Dialer
-	onSessionEnd  func()
+	// OnProgress runs synchronously after each successful batch, including stale batches.
+	OnProgress   func(seq int64)
+	onSessionEnd func()
 }
 
 // Run performs one backfill subscription session. The runner owns retries and
@@ -76,8 +78,15 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 	}()
 
-	log.Printf("[%s] connected, cursor=%v", c.Host, cursor)
+	log.Printf("[%s] connected, cursor=%d", c.Host, cursorValue(cursor))
 	return c.readLoop(ctx, conn)
+}
+
+func cursorValue(cursor *int64) int64 {
+	if cursor == nil {
+		return 0
+	}
+	return *cursor
 }
 
 func (c *Consumer) resolveCursor(ctx context.Context) (*int64, error) {
@@ -186,6 +195,9 @@ func (c *Consumer) handleMessage(ctx context.Context, msgType string, r io.Reade
 			return false, fmt.Errorf("processing label batch seq=%d: %w", seq, err)
 		}
 		log.Printf("[%s] processed seq=%d labels=%d", c.Host, seq, len(labels))
+		if c.OnProgress != nil {
+			c.OnProgress(seq)
+		}
 		return c.TargetSeq != nil && seq >= *c.TargetSeq, nil
 	case "#info":
 		var info comatproto.LabelSubscribeLabels_Info

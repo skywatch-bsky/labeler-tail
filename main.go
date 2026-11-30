@@ -8,6 +8,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/skywatch-bsky/label-consumer/internal/app"
 	"github.com/skywatch-bsky/label-consumer/internal/backfill"
 	"github.com/skywatch-bsky/label-consumer/internal/backoff"
@@ -27,6 +29,12 @@ type backfillerFunc func(context.Context, []relay.ResolvedLabeler) error
 
 func (f backfillerFunc) Run(ctx context.Context, labelers []relay.ResolvedLabeler) error {
 	return f(ctx, labelers)
+}
+
+func newBackfillSessionFactory(pool *pgxpool.Pool) func(backfill.SessionConfig) backfill.Session {
+	return func(sc backfill.SessionConfig) backfill.Session {
+		return &consumer.Consumer{Host: sc.Endpoint, LabelerDID: sc.LabelerDID, Store: &storage.LabelStore{Pool: pool}, InitialCursor: sc.InitialCursor, TargetSeq: sc.TargetSeq, IdleTimeout: sc.IdleTimeout, OnProgress: sc.OnProgress}
+	}
 }
 
 func main() {
@@ -56,9 +64,7 @@ func run(ctx context.Context) error {
 		return relay.ResolveLabelers(ctx, nil, cfg.RelayHost, cfg.LabelerDIDs, backoff.New(retryCfg, nil))
 	})
 	bf := backfillerFunc(func(ctx context.Context, labelers []relay.ResolvedLabeler) error {
-		return backfill.Run(ctx, backfill.Config{}, &storage.BackfillStore{Pool: pool}, labelers, func(sc backfill.SessionConfig) backfill.Session {
-			return &consumer.Consumer{Host: sc.Endpoint, LabelerDID: sc.LabelerDID, Store: &storage.LabelStore{Pool: pool}, InitialCursor: sc.InitialCursor, TargetSeq: sc.TargetSeq, IdleTimeout: sc.IdleTimeout}
-		}, retryCfg, nil)
+		return backfill.Run(ctx, backfill.Config{}, &storage.BackfillStore{Pool: pool}, labelers, newBackfillSessionFactory(pool), retryCfg, nil)
 	})
 	dids := make(map[string]struct{}, len(cfg.LabelerDIDs))
 	for _, did := range cfg.LabelerDIDs {

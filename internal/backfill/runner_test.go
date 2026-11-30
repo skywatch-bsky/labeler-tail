@@ -158,8 +158,8 @@ func TestDrainToTargetMarksComplete(t *testing.T) {
 				received = sc
 				return sessionFunc(func(ctx context.Context) error {
 					attemptCtx = ctx
-					if _, ok := ctx.Deadline(); !ok {
-						sessionErr = errors.New("attempt has no deadline")
+					if _, ok := ctx.Deadline(); ok || sc.OnProgress == nil {
+						sessionErr = errors.New("target attempt needs a progress hook and no fixed deadline")
 					}
 					return sessionErr
 				})
@@ -289,8 +289,8 @@ func TestMaxDrainDeadlineCountsAsFailedAttempt(t *testing.T) {
 				attempts++
 				return sessionFunc(func(ctx context.Context) error {
 					<-ctx.Done()
-					if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-						sessionErr = fmt.Errorf("attempt ended with %v", ctx.Err())
+					if !errors.Is(context.Cause(ctx), errDrainStalled) {
+						sessionErr = fmt.Errorf("attempt ended with cause %v", context.Cause(ctx))
 					}
 					if returnNil {
 						return nil
@@ -302,6 +302,231 @@ func TestMaxDrainDeadlineCountsAsFailedAttempt(t *testing.T) {
 				t.Fatalf("err=%v session error=%v attempts=%d completions=%v", err, sessionErr, attempts, store.completed)
 			}
 		})
+	}
+}
+
+func TestProgressKeepsTargetDrainAlive(t *testing.T) {
+	store := &fakeStore{}
+	attempts := 0
+	err := Run(t.Context(), Config{MaxDrain: 50 * time.Millisecond}, store, []relay.ResolvedLabeler{testLabeler()}, func(sc SessionConfig) Session {
+		attempts++
+		return sessionFunc(func(ctx context.Context) error {
+			if sc.OnProgress == nil {
+				return errors.New("missing progress hook")
+			}
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			// Eight persisted batches take more than three drain windows.
+			for seq := int64(1); seq <= 8; seq++ {
+				select {
+				case <-ctx.Done():
+					return context.Cause(ctx)
+				case <-ticker.C:
+					sc.OnProgress(seq)
+				}
+			}
+			sc.OnProgress(*sc.TargetSeq)
+			return nil
+		})
+	}, retryConfig(), noSleep)
+	if err != nil || attempts != 1 || len(store.completed) != 1 {
+		t.Fatalf("err=%v attempts=%d completions=%v", err, attempts, store.completed)
+	}
+}
+
+func TestTargetDrainStallStillTimesOut(t *testing.T) {
+	output := captureLogs(t)
+	store := &fakeStore{}
+	attempts := 0
+	var causes []error
+	err := Run(t.Context(), Config{MaxDrain: 50 * time.Millisecond}, store, []relay.ResolvedLabeler{testLabeler()}, func(SessionConfig) Session {
+		attempts++
+		return sessionFunc(func(ctx context.Context) error {
+			<-ctx.Done()
+			causes = append(causes, context.Cause(ctx))
+			return fmt.Errorf("session canceled: %w", ctx.Err())
+		})
+	}, retryConfig(), noSleep)
+	if err != nil || attempts != MaxAttempts || len(store.completed) != 0 {
+		t.Fatalf("err=%v attempts=%d completions=%v", err, attempts, store.completed)
+	}
+	for _, cause := range causes {
+		if !errors.Is(cause, errDrainStalled) {
+			t.Errorf("cause=%v", cause)
+		}
+	}
+	if !strings.Contains(output.String(), "deferred") || !strings.Contains(output.String(), errDrainStalled.Error()) {
+		t.Fatalf("missing stall diagnosis in defer warning: %s", output.String())
+	}
+}
+
+func TestNilTargetKeepsWallClockCap(t *testing.T) {
+	for _, returnNil := range []bool{false, true} {
+		t.Run(fmt.Sprint(returnNil), func(t *testing.T) {
+			labeler := testLabeler()
+			labeler.LastUpstreamSeq = nil
+			progressTicks := 0
+			err := drainAttempt(t.Context(), Config{MaxDrain: 50 * time.Millisecond}, labeler, func(sc SessionConfig) Session {
+				if sc.OnProgress != nil {
+					t.Error("nil-target attempt received reset hook")
+				}
+				return sessionFunc(func(ctx context.Context) error {
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("nil-target attempt has no fixed deadline")
+					}
+					ticker := time.NewTicker(5 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-ctx.Done():
+							if returnNil {
+								return nil
+							}
+							return ctx.Err()
+						case <-ticker.C:
+							progressTicks++
+							if sc.OnProgress != nil {
+								sc.OnProgress(int64(progressTicks))
+							}
+						}
+					}
+				})
+			})
+			if !errors.Is(err, context.DeadlineExceeded) || progressTicks == 0 {
+				t.Fatalf("err=%v progress ticks=%d", err, progressTicks)
+			}
+		})
+	}
+}
+
+func TestDrainAttemptJoinsWatchdog(t *testing.T) {
+	failure := errors.New("session failure")
+	for _, name := range []string{"nil session", "immediate error", "success", "stall", "parent cancellation"} {
+		t.Run(name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var watchdog *attemptWatchdog
+			window := time.Hour
+			if name == "stall" {
+				window = 10 * time.Millisecond
+			}
+			err := drainAttemptWithWatchdog(parent, Config{MaxDrain: window}, testLabeler(), func(SessionConfig) Session {
+				if name == "nil session" {
+					return nil
+				}
+				return sessionFunc(func(ctx context.Context) error {
+					switch name {
+					case "immediate error":
+						return failure
+					case "parent cancellation":
+						cancel()
+						fallthrough
+					case "stall":
+						<-ctx.Done()
+						return ctx.Err()
+					default:
+						return nil
+					}
+				})
+			}, func(ctx context.Context, window time.Duration) (*attemptWatchdog, func(int64), func()) {
+				w, reset, stop := startAttemptWatchdog(ctx, window)
+				watchdog = w
+				return w, reset, stop
+			})
+			select {
+			case <-watchdog.done:
+			default:
+				t.Fatal("drain attempt returned before watchdog joined")
+			}
+			switch name {
+			case "success":
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "stall":
+				if !errors.Is(err, errDrainStalled) {
+					t.Fatalf("err=%v", err)
+				}
+			case "parent cancellation":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("err=%v", err)
+				}
+			case "immediate error":
+				if !errors.Is(err, failure) {
+					t.Fatalf("err=%v", err)
+				}
+			default:
+				if err == nil {
+					t.Fatal("nil session accepted")
+				}
+			}
+		})
+	}
+}
+
+func TestWatchdogStopJoins(t *testing.T) {
+	watchdog, _, stop := startAttemptWatchdog(t.Context(), time.Hour)
+	stop()
+	stop()
+	select {
+	case <-watchdog.done:
+	default:
+		t.Fatal("stop returned before watchdog joined")
+	}
+	if !errors.Is(watchdog.Err(), context.Canceled) {
+		t.Fatalf("context error=%v", watchdog.Err())
+	}
+}
+
+func TestWatchdogResetDefersCancel(t *testing.T) {
+	watchdog, reset, stop := startAttemptWatchdog(t.Context(), 50*time.Millisecond)
+	defer stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for seq := int64(0); seq < 8; seq++ {
+		select {
+		case <-watchdog.Done():
+			t.Fatalf("watchdog canceled during progress: %v", context.Cause(watchdog))
+		case <-ticker.C:
+			// Replay batches below applied progress must still reset the window.
+			reset(0)
+		}
+	}
+	select {
+	case <-watchdog.Done():
+	case <-time.After(time.Second):
+		t.Fatal("watchdog never stalled after progress stopped")
+	}
+	if !errors.Is(context.Cause(watchdog), errDrainStalled) {
+		t.Fatalf("cause=%v", context.Cause(watchdog))
+	}
+}
+
+func TestWatchdogStallsWithoutProgress(t *testing.T) {
+	watchdog, _, stop := startAttemptWatchdog(t.Context(), 10*time.Millisecond)
+	defer stop()
+	select {
+	case <-watchdog.Done():
+	case <-time.After(time.Second):
+		t.Fatal("watchdog never stalled")
+	}
+	if !errors.Is(context.Cause(watchdog), errDrainStalled) {
+		t.Fatalf("cause=%v", context.Cause(watchdog))
+	}
+}
+
+func TestWatchdogTinyWindowNoPanic(t *testing.T) {
+	store := &fakeStore{}
+	attempts := 0
+	err := Run(t.Context(), Config{MaxDrain: time.Nanosecond}, store, []relay.ResolvedLabeler{testLabeler()}, func(SessionConfig) Session {
+		attempts++
+		return sessionFunc(func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}, retryConfig(), noSleep)
+	if err != nil || attempts != MaxAttempts || len(store.completed) != 0 {
+		t.Fatalf("err=%v attempts=%d completions=%v", err, attempts, store.completed)
 	}
 }
 
