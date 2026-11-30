@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -159,6 +160,76 @@ func TestDrainStopsAtTargetSeqAndPersistsCrossingBatch(t *testing.T) {
 	}
 }
 
+func TestOnProgressFiresPerBatch(t *testing.T) {
+	store := &fakeStore{}
+	sequences := []int64{4, 4, 2, 8, 9, 10}
+	frames := make([][]byte, len(sequences))
+	for i, seq := range sequences {
+		frames[i] = labelsFrame(t, seq)
+	}
+	c := testConsumer(t, store, func(conn *websocket.Conn, _ *http.Request) {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for _, data := range frames {
+			<-ticker.C
+			if err := conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
+				return
+			}
+		}
+		waitForClose(conn)
+	})
+	c.IdleTimeout = 200 * time.Millisecond
+	c.TargetSeq = int64ptr(10)
+	var progress []int64
+	c.OnProgress = func(seq int64) {
+		progress = append(progress, seq)
+		if len(store.calls) != len(progress) || store.calls[len(store.calls)-1].seq != seq {
+			t.Errorf("progress=%v reported before corresponding batch: %+v", progress, store.calls)
+		}
+	}
+	started := time.Now()
+	if err := runSession(t, c); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed <= c.IdleTimeout {
+		t.Fatalf("session lasted %s, want longer than idle timeout %s", elapsed, c.IdleTimeout)
+	}
+	if !reflect.DeepEqual(progress, sequences) {
+		t.Fatalf("progress=%v, want %v", progress, sequences)
+	}
+	if len(progress) != len(store.calls) {
+		t.Fatalf("progress callbacks=%d, persisted batches=%d", len(progress), len(store.calls))
+	}
+}
+
+func TestConnectLogShowsCursorValue(t *testing.T) {
+	var output bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+
+	data := labelsFrame(t, 43)
+	c := testConsumer(t, &fakeStore{cursor: int64ptr(42)}, func(conn *websocket.Conn, _ *http.Request) {
+		if err := conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
+			return
+		}
+		waitForClose(conn)
+	})
+	c.InitialCursor, c.TargetSeq = int64ptr(7), int64ptr(43)
+	if err := runSession(t, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := output.String(); !strings.Contains(got, "connected, cursor=42\n") {
+		t.Fatalf("log=%q, want resolved cursor value", got)
+	}
+}
+
+func TestCursorValueNil(t *testing.T) {
+	if got := cursorValue(nil); got != 0 {
+		t.Fatalf("nil cursor value=%d, want 0", got)
+	}
+}
+
 func TestNilTargetNoSeqStop(t *testing.T) {
 	store := &fakeStore{}
 	frames := [][]byte{labelsFrame(t, 1), labelsFrame(t, 100)}
@@ -295,8 +366,13 @@ func TestStoreFailureAtTargetReturnsError(t *testing.T) {
 		waitForClose(conn)
 	})
 	c.TargetSeq = int64ptr(10)
+	progressCalls := 0
+	c.OnProgress = func(int64) { progressCalls++ }
 	if err := runSession(t, c); !errors.Is(err, want) {
 		t.Fatalf("error=%v, want storage error", err)
+	}
+	if progressCalls != 0 {
+		t.Fatalf("progress callbacks=%d after failed persistence, want 0", progressCalls)
 	}
 }
 

@@ -5,8 +5,10 @@ package backfill
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/skywatch-bsky/label-consumer/internal/backoff"
@@ -30,6 +32,7 @@ type SessionConfig struct {
 	InitialCursor, TargetSeq *int64
 	IdleTimeout              time.Duration
 	MaxDrain                 time.Duration
+	OnProgress               func(seq int64)
 }
 
 type Config struct {
@@ -116,21 +119,85 @@ func drainLabeler(ctx context.Context, cfg Config, store Store, labeler relay.Re
 	return fmt.Errorf("failed to drain after %d attempts: %w", MaxAttempts, err)
 }
 
+var errDrainStalled = errors.New("backfill drain stalled: no persisted batches within max drain window")
+
+type attemptWatchdog struct {
+	context.Context
+	mu           sync.Mutex
+	lastProgress time.Time
+	done         chan struct{}
+}
+
+func startAttemptWatchdog(parent context.Context, window time.Duration) (*attemptWatchdog, func(int64), func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	watchdog := &attemptWatchdog{Context: ctx, lastProgress: time.Now(), done: make(chan struct{})}
+	interval := max(time.Nanosecond, min(time.Second, window/8))
+	go func() {
+		defer close(watchdog.done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				watchdog.mu.Lock()
+				if time.Since(watchdog.lastProgress) > window {
+					// Serialize the decision and cancellation with resets.
+					cancel(errDrainStalled)
+					watchdog.mu.Unlock()
+					return
+				}
+				watchdog.mu.Unlock()
+			}
+		}
+	}()
+	reset := func(_ int64) {
+		watchdog.mu.Lock()
+		defer watchdog.mu.Unlock()
+		watchdog.lastProgress = time.Now()
+	}
+	stop := func() {
+		cancel(nil)
+		<-watchdog.done
+	}
+	return watchdog, reset, stop
+}
+
 func drainAttempt(ctx context.Context, cfg Config, labeler relay.ResolvedLabeler, newSession func(SessionConfig) Session) error {
-	attemptCtx, cancel := context.WithTimeout(ctx, cfg.MaxDrain)
-	defer cancel()
+	return drainAttemptWithWatchdog(ctx, cfg, labeler, newSession, startAttemptWatchdog)
+}
+
+func drainAttemptWithWatchdog(ctx context.Context, cfg Config, labeler relay.ResolvedLabeler, newSession func(SessionConfig) Session,
+	startWatchdog func(context.Context, time.Duration) (*attemptWatchdog, func(int64), func()),
+) error {
+	var attemptCtx context.Context
+	var onProgress func(int64)
+	var stop func()
+	if labeler.LastUpstreamSeq != nil {
+		attemptCtx, onProgress, stop = startWatchdog(ctx, cfg.MaxDrain)
+	} else {
+		attemptCtx, stop = context.WithTimeout(ctx, cfg.MaxDrain)
+	}
+	defer stop()
 	zero := int64(0)
 	session := newSession(SessionConfig{
 		Endpoint: labeler.Endpoint, LabelerDID: labeler.DID,
 		InitialCursor: &zero, TargetSeq: labeler.LastUpstreamSeq,
 		IdleTimeout: cfg.IdleTimeout, MaxDrain: cfg.MaxDrain,
+		// Even stale batches advance the source cursor during replay. The
+		// watchdog measures absence of persisted batches, not origin idleness.
+		OnProgress: onProgress,
 	})
 	if session == nil {
 		return fmt.Errorf("failed to create backfill session")
 	}
 	err := session.Run(attemptCtx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if attemptCtx.Err() != nil {
-		return attemptCtx.Err()
+		return context.Cause(attemptCtx)
 	}
 	return err
 }
